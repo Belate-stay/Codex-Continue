@@ -30,8 +30,9 @@ internal static class Native
                      WS_POPUP = unchecked((int)0x80000000);
     public const int SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004,
                      SWP_NOACTIVATE = 0x0010, SWP_FRAMECHANGED = 0x0020;
-    public const int WM_GETMINMAXINFO = 0x0024, WM_SETTINGCHANGE = 0x001A;
+    public const int WM_GETMINMAXINFO = 0x0024, WM_SETTINGCHANGE = 0x001A, WM_SETICON = 0x0080;
     public const int WM_DWMCOLORIZATIONCOLORCHANGED = 0x0320;
+    public const int ICON_SMALL = 0, ICON_BIG = 1, SW_RESTORE = 9;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
 
     [DllImport("user32.dll", EntryPoint = "GetWindowLong")] static extern int GetWindowLong32(IntPtr h, int i);
@@ -44,6 +45,7 @@ internal static class Native
     public static IntPtr SetWindowLongPtr(IntPtr h, int i, IntPtr v) =>
         IntPtr.Size == 8 ? SetWindowLongPtr64(h, i, v) : new IntPtr(SetWindowLong32(h, i, v.ToInt32()));
 
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -68,6 +70,8 @@ internal static class Native
         s |= WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
         s &= ~WS_POPUP;
         SetWindowLongPtr(hwnd, GWL_STYLE, new IntPtr(s));
+        int disable = 0;
+        DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, 4);
         SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
@@ -141,6 +145,7 @@ internal static class Native
     [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
 
     // ---- DWM (rounded corners / dark titlebar) ----
+    public const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     public const int DWMWA_BORDER_COLOR = 34;

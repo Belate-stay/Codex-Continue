@@ -16,8 +16,9 @@ namespace CodexContinue;
 public sealed class RateLimitsClient : IDisposable
 {
     public sealed record Window(double? UsedPercent, DateTime? ResetsAt, long? WindowMinutes);
-    public sealed record Reading(Window Primary, Window Secondary, bool? UsageAllowed, string? ReachedType, string PlanType);
+    public sealed record Reading(Window Primary, Window Secondary, bool? UsageAllowed, string? ReachedType, string PlanType, DateTime? UpsellResetAt = null);
     public sealed record AccountInfo(string Email, string PlanType);
+    public sealed record ThreadSummary(string Id, string Name, string? RolloutPath, long UpdatedAt);
 
     readonly object _gate = new();
     Process? _proc;
@@ -46,7 +47,91 @@ public sealed class RateLimitsClient : IDisposable
         catch { return null; }
     }
 
-    JsonElement? Request(string method, object? args)
+    /// <summary>
+    /// Authoritative user conversations via app-server `thread/list` (non-archived, newest first,
+    /// backed by Codex's state DB without scanning every historical JSONL rollout).
+    /// Excludes subagent / Guardian review threads. Returns null when RPC is unavailable.
+    /// </summary>
+    public List<ThreadSummary>? ListThreads(int limit = 50)
+    {
+        var result = Request("thread/list", new
+        {
+            limit,
+            archived = false,
+            sortKey = "updated_at",
+            useStateDbOnly = true,
+        }, timeoutSeconds: 8);
+        if (result is not { } r) return null;
+        try
+        {
+            if (!r.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+                return null;
+            var list = new List<ThreadSummary>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in data.EnumerateArray())
+            {
+                if (IsInternalThread(item)) continue;
+                var id = item.TryGetProperty("id", out var idEl) ? idEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(id) || !seen.Add(id)) continue;
+                var rawName = item.TryGetProperty("name", out var nEl) ? nEl.GetString() : null;
+                var preview = item.TryGetProperty("preview", out var pEl) ? pEl.GetString() : null;
+                var path = item.TryGetProperty("path", out var pathEl) ? pathEl.GetString() : null;
+                long updatedAt = item.TryGetProperty("updatedAt", out var uEl) && uEl.ValueKind == JsonValueKind.Number
+                    ? uEl.GetInt64() : 0;
+                string display = NormalizeThreadName(rawName, preview, id);
+                list.Add(new ThreadSummary(id, display, path, updatedAt));
+            }
+            return list;
+        }
+        catch { return null; }
+    }
+
+    static bool IsInternalThread(JsonElement item)
+    {
+        if (item.TryGetProperty("parentThreadId", out var p) && p.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(p.GetString()))
+            return true;
+        if (item.TryGetProperty("threadSource", out var ts) && ts.ValueKind == JsonValueKind.String)
+        {
+            string s = ts.GetString() ?? "";
+            if (s.Equals("guardian_review", StringComparison.OrdinalIgnoreCase) || s.Equals("subagent", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        if (item.TryGetProperty("source", out var src))
+        {
+            if (src.ValueKind == JsonValueKind.Object) return true;
+            if (src.ValueKind == JsonValueKind.String && (src.GetString() ?? "").Contains("subagent", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    static string NormalizeThreadName(string? name, string? preview, string id)
+    {
+        string candidate = FirstReadableLine(name);
+        if (candidate.Length == 0) candidate = FirstReadableLine(preview);
+        if (candidate.Length == 0)
+        {
+            string shortId = id.Substring(0, Math.Min(8, id.Length));
+            return (Loc.IsZh() ? "对话 " : "Chat ") + shortId;
+        }
+        return candidate.Length > 80 ? candidate[..80] + "…" : candidate;
+    }
+
+    static string FirstReadableLine(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        foreach (var raw in text.Split('\n'))
+        {
+            string line = raw.Trim();
+            if (line.Length == 0) continue;
+            if (line.StartsWith("# Files mentioned by the user", StringComparison.OrdinalIgnoreCase)) continue;
+            if (line.StartsWith("## ", StringComparison.Ordinal)) continue;
+            return line.Replace('\r', ' ');
+        }
+        return "";
+    }
+
+    JsonElement? Request(string method, object? args, int timeoutSeconds = 5)
     {
         lock (_gate)
         {
@@ -63,10 +148,11 @@ public sealed class RateLimitsClient : IDisposable
                 }));
                 _proc.StandardInput.Flush();
 
+                var timeout = TimeSpan.FromSeconds(timeoutSeconds);
                 var sw = Stopwatch.StartNew();
-                while (sw.Elapsed < TimeSpan.FromSeconds(5))
+                while (sw.Elapsed < timeout)
                 {
-                    string? line = ReadLine(TimeSpan.FromSeconds(5) - sw.Elapsed);
+                    string? line = ReadLine(timeout - sw.Elapsed);
                     if (line == null) break; // child died
                     JsonDocument doc;
                     try { doc = JsonDocument.Parse(line); } catch { continue; }
@@ -76,7 +162,7 @@ public sealed class RateLimitsClient : IDisposable
                         if (idEl.GetInt32() != id) continue;
                         if (doc.RootElement.TryGetProperty("error", out _)) return null;
                         // clone out of the disposed doc
-                        return doc.RootElement.GetProperty("result").Clone();
+                        return doc.RootElement.TryGetProperty("result", out var res) ? res.Clone() : null;
                     }
                 }
             }
@@ -103,7 +189,13 @@ public sealed class RateLimitsClient : IDisposable
             pri = ParseWindow(rl, "primary");
             sec = ParseWindow(rl, "secondary");
         }
-        return new Reading(pri, sec, allowed, reached, plan);
+        DateTime? upsellReset = null;
+        if (result.TryGetProperty("rateLimitUpsell", out var upsell) && upsell.ValueKind == JsonValueKind.Object
+            && upsell.TryGetProperty("reset_at", out var ur) && ur.ValueKind == JsonValueKind.Number)
+        {
+            upsellReset = DateTimeOffset.FromUnixTimeSeconds(ur.GetInt64()).LocalDateTime;
+        }
+        return new Reading(pri, sec, allowed, reached, plan, upsellReset);
     }
 
     static Window ParseWindow(JsonElement rl, string name)

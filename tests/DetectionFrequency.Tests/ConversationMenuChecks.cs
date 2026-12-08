@@ -10,7 +10,7 @@ static class ConversationMenuChecks
     public static void Run(MainWindow main)
     {
         var combo = (ComboBox)main.FindName("ConvoPick");
-        var row = (StackPanel)combo.Parent;
+        var row = (Panel)combo.Parent;
         ((Panel)row.Parent).Children.Remove(row);
         row.VerticalAlignment = VerticalAlignment.Top;
         var label = (TextBlock)main.FindName("LblConvo");
@@ -88,8 +88,8 @@ static class ConversationMenuChecks
             var fieldRight = field.PointToScreen(new Point(field.ActualWidth, 0));
             var menuRight = menu.PointToScreen(new Point(menu.ActualWidth, 0));
             Console.WriteLine($"Menu geometry: short/long width={shortWidth:0.##}/{longWidth:0.##}, left delta={menuTop.X - fieldLeft.X:0.##}px, right delta={menuRight.X - fieldRight.X:0.##}px, gap={menuTop.Y - fieldBottom.Y:0.##}px");
-            Require(Math.Abs(shortWidth - 380) < 0.01 && Math.Abs(longWidth - 380) < 0.01,
-                "Conversation field changes width with its title instead of staying at 380 DIPs");
+            Require(Math.Abs(longWidth - shortWidth) < 0.01 && shortWidth >= 300,
+                "Conversation field changes width with its title instead of staying stable");
             Require(Math.Abs(menuTop.X - fieldLeft.X) <= 1 && Math.Abs(menuRight.X - fieldRight.X) <= 1,
                 "Menu edges do not align with the conversation field");
             Require(menuTop.Y <= fieldBottom.Y && fieldBottom.Y - menuTop.Y <= 2,

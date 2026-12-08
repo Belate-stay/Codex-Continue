@@ -32,7 +32,7 @@ static class BorderlessChecks
                 ThemeManager.SetMode(appearance, Application.Current);
                 ThemeManager.SetAccent(color, Application.Current, animate: false);
                 Loc.Set(appearance == CodexContinue.ThemeMode.Light ? Loc.Lang.Zh : Loc.Lang.En); Invoke(main, "ApplyLoc");
-                foreach (string view in new[] { "Auto", "Manual", "Settings" })
+                foreach (string view in new[] { "Auto", "Log", "Settings" })
                 {
                     Invoke(main, "SwitchView", Enum.Parse(typeof(MainWindow).GetNestedType("ViewMode", BindingFlags.NonPublic)!, view));
                     Pump(500);

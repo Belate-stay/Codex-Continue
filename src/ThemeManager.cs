@@ -50,13 +50,20 @@ public static partial class ThemeManager
     public static string Accent { get; private set; } = "blue";
 
     public static event Action? ThemeChanged;
+    public static event Action? SystemThemeChanged;
+    internal static Func<bool>? SystemUsesLightThemeOverride { get; set; }
 
     static ThemeManager()
     {
         SystemEvents.UserPreferenceChanged += (_, e) =>
         {
-            if ((e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color) &&
-                (Mode == ThemeMode.System || Accent == "system" || TransparencyRequested)) RefreshSystemPreferences();
+            if (e.Category is UserPreferenceCategory.General or UserPreferenceCategory.Color)
+            {
+                if (Mode == ThemeMode.System || Accent == "system" || TransparencyRequested)
+                    RefreshSystemPreferences();
+                else
+                    NotifySystemThemeChanged();
+            }
         };
         SystemParameters.StaticPropertyChanged += (_, e) => { if (e.PropertyName == nameof(SystemParameters.HighContrast)) RefreshSystemPreferences(); };
     }
@@ -87,6 +94,19 @@ public static partial class ThemeManager
         catch { return true; }
     }
 
+    public static bool SystemUsesLightTheme()
+    {
+        if (SystemUsesLightThemeOverride is { } fn) return fn();
+        try
+        {
+            object? v = Registry.GetValue(
+                @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "SystemUsesLightTheme", null);
+            return v is int i ? i != 0 : AppsUseLightTheme();
+        }
+        catch { return AppsUseLightTheme(); }
+    }
+
     public static void ApplyTo(Application app)
     {
         bool dark = IsDark();
@@ -111,15 +131,15 @@ public static partial class ThemeManager
         bool dark = IsDark();
         var colors = Accent switch
         {
-            "black" => dark ? new[] { "#101216", "#FFFFFF", "#D5DAE2", "#292E36", "#697180" }
+            "black" => dark ? new[] { "#EAEEF4", "#12151B", "#EEF2F8", "#2B313D", "#9AA4B4" }
                             : new[] { "#252930", "#FFFFFF", "#303640", "#EAEDF1", "#252930" },
-            "green" => dark ? new[] { "#2D6A50", "#FFFFFF", "#9CD4BA", "#20392D", "#5E9E7E" }
+            "green" => dark ? new[] { "#2F7A5B", "#FFFFFF", "#A4E0C5", "#203D31", "#5E9E7E" }
                             : new[] { "#255C47", "#FFFFFF", "#255C47", "#E5F1EA", "#255C47" },
-            "gray" => dark ? new[] { "#C3CDD9", "#1B2636", "#D3DCE7", "#2C333D", "#E0E6ED" }
+            "gray" => dark ? new[] { "#B8C4D4", "#182230", "#D6DFEB", "#2A313D", "#D8E0EA" }
                            : new[] { "#DEE4EC", "#263143", "#42536B", "#EEF1F5", "#ABB8C9" },
             "pink" => dark ? new[] { "#DF90B5", "#361426", "#F4B8D5", "#432A38", "#F3BCD7" }
                            : new[] { "#F0AFCB", "#4B1931", "#99315E", "#FCE9F2", "#DB83AB" },
-            _ => dark ? new[] { "#3563D9", "#FFFFFF", "#A5BDFF", "#253357", "#6F91EE" }
+            _ => dark ? new[] { "#4270E6", "#FFFFFF", "#A8C0FF", "#253458", "#6F91EE" }
                       : new[] { "#3563D9", "#FFFFFF", "#355DCA", "#EAF0FF", "#315AC2" },
         };
         Color fill = (Color)ColorConverter.ConvertFromString(colors[0]);
@@ -142,7 +162,7 @@ public static partial class ThemeManager
             ("AccentPressedBrush", Blend(fill, Colors.Black, 0.14)),
             ("ButtonSurfaceBrush", surface), ("KeycapFaceBrush", surface), ("SelectBgBrush", surface),
             ("ButtonHoverBrush", hover), ("ButtonPressedBrush", Blend(surface, fill, 0.20)),
-            ("FocusRingBrush", Color.FromArgb(55, ink.R, ink.G, ink.B)),
+            ("FocusRingBrush", Color.FromArgb((byte)(dark ? 64 : 48), ink.R, ink.G, ink.B)),
             ("CaptionHoverBrush", hover),
         })
         {
@@ -201,6 +221,18 @@ public static class Motion
     /// 速率差加大、先快后慢再明显)：起步 ~5×均速冲刺、中段急减速、末段长尾缓停。</summary>
     public static IEasingFunction QuartOut { get; } = new BezierEase { X1 = 0.165, Y1 = 0.84, X2 = 0.44, Y2 = 1 };
 
+    /// <summary>Primary spatial easing matching MoveModePill (0.165,0.84,0.44,1) — pronounced fast-then-slow with silky tail.</summary>
+    public static IEasingFunction SmoothOut { get; } = QuartOut;
+
+    /// <summary>Silky zero-overshoot settle matching MoveModePill (QuartOut).</summary>
+    public static IEasingFunction SpringOut { get; } = QuartOut;
+
+    /// <summary>Smooth 先慢后快 exit matching SwitchView departure.</summary>
+    public static IEasingFunction GentleExit { get; } = new CubicEase { EasingMode = EasingMode.EaseIn };
+
+    /// <summary>Fluent emphasized spatial deceleration (0.2,0,0,1).</summary>
+    public static IEasingFunction Emphasized { get; } = new BezierEase { X1 = 0.2, Y1 = 0, X2 = 0, Y2 = 1 };
+
     /// <summary>SoftOut as a pure function for per-frame timer math (no animation clock).</summary>
     public static double SoftOutValue(double t)
     {
@@ -214,6 +246,31 @@ public static class Motion
             u -= (x - t) / dx;
         }
         return 3 * u * (1 - u) * (1 - u) * y1 + 3 * u * u * (1 - u) * y2 + u * u * u;
+    }
+
+    /// <summary>QuartOut (0.165,0.84,0.44,1) as a pure function for frame-locked rendering ticks.</summary>
+    public static double QuartOutValue(double t)
+    {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        const double x1 = 0.165, y1 = 0.84, x2 = 0.44, y2 = 1.0;
+        double u = t;
+        for (int i = 0; i < 8; i++)
+        {
+            double x = 3 * u * (1 - u) * (1 - u) * x1 + 3 * u * u * (1 - u) * x2 + u * u * u;
+            double dx = 3 * (1 - u) * (1 - u) * x1 + 6 * u * (1 - u) * (x2 - x1) + 3 * u * u * (1 - x2);
+            if (Math.Abs(dx) < 1e-6) break;
+            u -= (x - t) / dx;
+        }
+        return 3 * u * (1 - u) * (1 - u) * y1 + 3 * u * u * (1 - u) * y2 + u * u * u;
+    }
+
+    /// <summary>GentleExit (CubicEase EaseIn) as a pure function for frame-locked rendering ticks.</summary>
+    public static double GentleExitValue(double t)
+    {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        return t * t * t;
     }
 
     /// <summary>Fade + 8px slide-up entrance, the standard Fluent list/panel reveal.</summary>

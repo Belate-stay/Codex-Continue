@@ -69,6 +69,7 @@ public partial class MainWindow
         ApplyUpdateLoc();
         UpdateToast.Visibility = Visibility.Visible;
         UpdateToast.IsHitTestVisible = true;
+        UpdateToastStackSpacing();
         UpdateToast.RenderTransform = new TranslateTransform();
         UpdateToast.BeginAnimation(OpacityProperty, null);
         UpdateToast.Opacity = 1;
@@ -84,10 +85,19 @@ public partial class MainWindow
         _updateToastDismissed = true;
         int revision = ++_updateToastRevision;
         UpdateToast.IsHitTestVisible = false;
-        if (!SystemParameters.ClientAreaAnimation) { UpdateToast.Visibility = Visibility.Collapsed; return; }
-        var fade = new DoubleAnimation(UpdateToast.Opacity, 0, TimeSpan.FromMilliseconds(160)) { EasingFunction = Motion.SoftOut };
-        fade.Completed += (_, _) => { if (revision == _updateToastRevision) UpdateToast.Visibility = Visibility.Collapsed; };
+        if (!SystemParameters.ClientAreaAnimation) { UpdateToast.Visibility = Visibility.Collapsed; UpdateToastStackSpacing(); return; }
+        var fade = new DoubleAnimation(UpdateToast.Opacity, 0, TimeSpan.FromMilliseconds(140)) { EasingFunction = Motion.SoftOut };
+        Timeline.SetDesiredFrameRate(fade, 240);
+        fade.Completed += (_, _) => { if (revision == _updateToastRevision) { UpdateToast.Visibility = Visibility.Collapsed; UpdateToastStackSpacing(); } };
         UpdateToast.BeginAnimation(OpacityProperty, fade);
+    }
+
+    void UpdateToastStackSpacing()
+    {
+        if (DisconnectToast == null) return;
+        DisconnectToast.Margin = UpdateToast != null && UpdateToast.Visibility == Visibility.Visible && DisconnectToast.Visibility == Visibility.Visible
+            ? new Thickness(0, 10, 0, 0)
+            : new Thickness(0);
     }
     void BtnUpdateToastClose_Click(object sender, RoutedEventArgs e) => DismissUpdateToast();
     void BtnUpdateToastOpen_Click(object sender, RoutedEventArgs e)
@@ -121,6 +131,7 @@ public partial class MainWindow
         UpdatePage.Opacity = 1;
         if (!SystemParameters.ClientAreaAnimation) { HideMenu(); return; }
         var fade = new DoubleAnimation(from, 1, TimeSpan.FromMilliseconds(240)) { EasingFunction = Motion.SettleOut };
+        Timeline.SetDesiredFrameRate(fade, 240);
         fade.Completed += (_, _) => HideMenu();
         UpdatePage.BeginAnimation(OpacityProperty, fade);
     }
@@ -141,7 +152,8 @@ public partial class MainWindow
                 TitleIcon.Visibility = TitleName.Visibility = Visibility.Collapsed;
         }
         if (!SystemParameters.ClientAreaAnimation) { Finish(); return; }
-        var fade = new DoubleAnimation(UpdatePage.Opacity, 0, TimeSpan.FromMilliseconds(200)) { EasingFunction = Motion.SoftOut };
+        var fade = new DoubleAnimation(UpdatePage.Opacity, 0, TimeSpan.FromMilliseconds(180)) { EasingFunction = Motion.SoftOut };
+        Timeline.SetDesiredFrameRate(fade, 240);
         fade.Completed += (_, _) => Finish();
         UpdatePage.BeginAnimation(OpacityProperty, fade);
     }

@@ -97,6 +97,7 @@ static class AdaptiveWindowChecks
                 ThemeManager.SetMode(lang == Loc.Lang.Zh ? CodexContinue.ThemeMode.Light : CodexContinue.ThemeMode.Dark, Application.Current);
                 Invoke(main, "ApplyLoc");
                 Invoke(main, "Render");
+                Find<CheckBox>(main, "ChkMultiPrompt").IsChecked = true;
                 foreach (var (width, height) in new[] { (640, 480), (800, 1200), (960, 540), (1120, 730), (1600, 900), (1920, 800) })
                 {
                     root.Width = host.Width = width; root.Height = host.Height = height;
@@ -104,13 +105,25 @@ static class AdaptiveWindowChecks
                     var page = Find<Grid>(main, "RunPage");
                     Require(Math.Abs(root.ActualWidth - width) < 1 && Math.Abs(root.ActualHeight - height) < 1, "The requested render size was constrained by the physical display");
                     var scroll = Find<ScrollViewer>(main, "RunScroll");
-                    Require(page.ActualWidth <= 1441 && page.ActualWidth <= root.ActualWidth + 1,
-                        "The home content stretches beyond its readable width or window");
+                    Require(page.ActualWidth <= root.ActualWidth + 1,
+                        "The home content stretches beyond the window width");
+                    if (width >= 1600)
+                        Require(page.ActualWidth >= width - 2, "Wide desktop view still leaves unused side blank bands");
+                    if (width >= 960)
+                        Require(scroll.ScrollableHeight <= 1, $"Desktop side-by-side layout at {width}x{height} triggered outer webpage-like scrolling ({scroll.ScrollableHeight})");
                     var quotaLabel = Find<FrameworkElement>(main, "QuotaLabel");
                     var detected = Find<FrameworkElement>(main, "LblDetect");
                     Require(RectOf(quotaLabel, page).Right + 8 <= RectOf(detected, page).Left,
                         "The full quota readout overlaps the detection time");
-                    foreach (string name in new[] { "BoxPrompt", "ConvoPick", "BtnAttach", "BtnRun" }) Inside(Find<FrameworkElement>(main, name), page);
+                    var cmdScroll = Find<ScrollViewer>(main, "CommandBodyScroll");
+                    foreach (string name in new[] { "ConvoPick", "ChkQuotaContinue", "ChkMultiPrompt", "BoxPrompt", "BtnAttach" })
+                    {
+                        var el = Find<FrameworkElement>(main, name);
+                        if (width >= 960 && height < 640) { el.BringIntoView(); Pump(20); }
+                        Inside(el, page);
+                    }
+                    cmdScroll.ScrollToTop();
+                    Inside(Find<FrameworkElement>(main, "BtnRun"), page);
                     var status = RectOf(Find<FrameworkElement>(main, "StatusCard"), page);
                     var command = RectOf(Find<FrameworkElement>(main, "CommandCard"), page);
                     Require(width < 960 ? status.Top >= command.Bottom + 8 : Math.Abs(status.Top - command.Top) < 1 && status.Right <= command.Left,
@@ -119,13 +132,12 @@ static class AdaptiveWindowChecks
                     Inside(Find<Button>(main, "BtnRun"), scroll);
                     scroll.ScrollToTop(); Pump(30);
                     Capture(host, root, $"adaptive-{width}x{height}-{lang}-home.png");
-                    Select(main, "Manual"); Pump(260);
-                    Inside(Find<FrameworkElement>(main, "SendTimePanel"), page);
-                    Require(Find<Grid>(main, "ContentHost").Opacity == 1, "Manual switching fades the shared page after a resize");
+                    Select(main, "Log"); Pump(480);
+                    Inside(Find<FrameworkElement>(main, "LogFilterAll"), Find<FrameworkElement>(main, "LogPage"));
                     Select(main, "Settings"); Pump(480);
                     var settings = Find<FrameworkElement>(main, "SettingsContent");
                     if (lang == Loc.Lang.En && width == 640)
-                        foreach (string name in new[] { "TabManual", "ThemeSystem", "LangSystem" })
+                        foreach (string name in new[] { "TabAuto", "ThemeSystem", "LangSystem" })
                         {
                             var control = Find<Control>(main, name);
                             Console.WriteLine($"Compact English {name}: actual={control.RenderSize}, desired={control.DesiredSize}, content={((ContentControl)control).Content}");

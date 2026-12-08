@@ -41,7 +41,7 @@ public sealed record QuotaSnapshot(
     /// or the recovery event would never fire.
     /// </summary>
     public bool IsExhausted(DateTime now) =>
-        BannerVisible || (UsedPercent >= 99 && ResetAt is { } r && now < r.AddMinutes(2));
+        BannerVisible || ((UsedPercent >= 99 || WeeklyPercent >= 99) && ResetAt is { } r && now < r.AddMinutes(2));
 }
 
 /// <summary>
@@ -147,7 +147,7 @@ public static class CodexService
         // rollout-file parse as fallback (goes stale while Codex is idle).
         var live = RateLimits.Read();
         var rl = live != null
-            ? new RolloutLimits(live.Primary.UsedPercent, live.Secondary.UsedPercent, live.Primary.ResetsAt, DateTime.Now)
+            ? new RolloutLimits(live.Primary.UsedPercent, live.Secondary.UsedPercent, ResolveEffectiveResetAt(live), DateTime.Now)
             : ReadRolloutRateLimits();
 
         // Backend flag beats UI: ordinaryUsageAllowed=false is exhaustion even before the banner paints.
@@ -198,53 +198,184 @@ public static class CodexService
             rl?.UsedPercent, rl?.WeeklyPercent, bannerVisible, rl?.ObservedAt ?? DateTime.Now);
     }
 
+    /// <summary>Choose the binding reset timestamp (weekly or upsell reset takes precedence when 5h quota is not the bottleneck).</summary>
+    internal static DateTime? ResolveEffectiveResetAt(RateLimitsClient.Reading live)
+    {
+        bool primaryExhausted = live.Primary.UsedPercent >= 99;
+        bool weeklyExhausted = live.Secondary.UsedPercent >= 99;
+        if (weeklyExhausted && primaryExhausted)
+        {
+            if (live.Primary.ResetsAt is { } p && live.Secondary.ResetsAt is { } s)
+                return s >= p ? s : p;
+            return live.Secondary.ResetsAt ?? live.Primary.ResetsAt ?? live.UpsellResetAt;
+        }
+        if (weeklyExhausted)
+            return live.Secondary.ResetsAt ?? live.UpsellResetAt ?? live.Primary.ResetsAt;
+        if (live.UsageAllowed == false && !primaryExhausted)
+            return live.UpsellResetAt ?? live.Secondary.ResetsAt ?? live.Primary.ResetsAt;
+        return live.Primary.ResetsAt;
+    }
+
     public sealed record RolloutLimits(double? UsedPercent, double? WeeklyPercent, DateTime? ResetAt, DateTime ObservedAt);
 
-    /// <summary>Shared persistent app-server child for real-time quota reads.</summary>
+    /// <summary>Shared persistent app-server child for real-time quota and thread reads.</summary>
     static readonly RateLimitsClient RateLimits = new();
+
+    /// <summary>Stop the background app-server helper on application exit.</summary>
+    public static void Shutdown() => RateLimits.Dispose();
 
     /// <summary>Account identity via app-server `account/read` (email + plan). Null when undetectable.</summary>
     public static RateLimitsClient.AccountInfo? ReadAccount() => RateLimits.ReadAccount();
 
-    /// <summary>A Codex conversation. Running = the conversation is EXECUTING right now
-    /// (thinking / calling tools / replying) — NOT merely loaded. 用户口径：只是打开不算运行。</summary>
-    public sealed record RunningThread(string Id, string Name, bool Running);
-
-    /// <summary>Window (in seconds) in which a rollout still counts as actively executing —
-    /// Codex appends to the rollout continuously while working; a still task stops writing.</summary>
-    const int RunningFreshSeconds = 180;
-
-    /// <summary>session uuid → newest rollout mtime. Rollout filenames embed the session uuid;
-    /// the file is appended per event, so freshness = the conversation is executing.</summary>
-    static Dictionary<string, DateTime> ReadRolloutActivity(string sessionsRoot)
+    /// <summary>A Codex conversation. Running = executing right now; Loaded = active writer lock held in Codex Desktop.</summary>
+    public sealed record RunningThread(string Id, string Name, bool Running, bool Loaded = false)
     {
-        var act = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        public bool IsOpenIdle => Loaded && !Running;
+    }
+
+    public enum ThreadLifecycleState { None, Running, Completed, UsageLimitExceeded, Aborted, Error }
+
+    public sealed record ThreadTurnSnapshot(ThreadLifecycleState State, string? TurnId, string? Detail, DateTime Mtime);
+
+    /// <summary>Fixed built-in continuation prompt sent automatically upon quota recovery.</summary>
+    public static string BuiltInContinuePrompt() =>
+        Loc.IsZh() ? "继续完成当前未完成的任务" : "Continue and finish the current unfinished task.";
+
+    /// <summary>Recent mtime window within which we inspect rollout tail events for task_started vs task_complete.</summary>
+    const int ActivityInspectMinutes = 20;
+    const int RunningFreshSeconds = 180;
+    static readonly Regex UuidRe = new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    static Dictionary<string, string> IndexRolloutFiles(string sessionsRoot)
+    {
+        var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var times = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            if (!Directory.Exists(sessionsRoot)) return act;
-            var uuidRe = new Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+            if (!Directory.Exists(sessionsRoot)) return files;
             foreach (var f in Directory.EnumerateFiles(sessionsRoot, "rollout-*.jsonl", SearchOption.AllDirectories))
             {
                 var t = File.GetLastWriteTime(f);
-                foreach (Match m in uuidRe.Matches(Path.GetFileName(f)))
+                foreach (Match m in UuidRe.Matches(Path.GetFileName(f)))
                 {
                     var id = m.Value;
-                    if (!act.TryGetValue(id, out var cur) || t > cur) act[id] = t;
+                    if (!times.TryGetValue(id, out var cur) || t > cur)
+                    {
+                        times[id] = t;
+                        files[id] = f;
+                    }
                 }
             }
         }
         catch { }
-        return act;
+        return files;
+    }
+
+    /// <summary>Inspect the newest lifecycle event in a conversation's latest rollout file.</summary>
+    public static ThreadTurnSnapshot ReadThreadTurnSnapshot(string? threadId)
+    {
+        if (string.IsNullOrWhiteSpace(threadId))
+            return new(ThreadLifecycleState.None, null, null, DateTime.MinValue);
+        try
+        {
+            string sessions = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "sessions");
+            var rolloutIndex = IndexRolloutFiles(sessions);
+            if (!rolloutIndex.TryGetValue(threadId, out var path))
+                return new(ThreadLifecycleState.None, null, null, DateTime.MinValue);
+            return ReadRolloutTailSnapshot(path);
+        }
+        catch
+        {
+            return new(ThreadLifecycleState.None, null, null, DateTime.MinValue);
+        }
+    }
+
+    static ThreadTurnSnapshot ReadRolloutTailSnapshot(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return new(ThreadLifecycleState.None, null, null, DateTime.MinValue);
+        try
+        {
+            DateTime mtime = File.GetLastWriteTime(path);
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long start = Math.Max(0, fs.Length - 256 * 1024);
+            fs.Seek(start, SeekOrigin.Begin);
+            using var sr = new StreamReader(fs, System.Text.Encoding.UTF8);
+            string tail = sr.ReadToEnd();
+            var lines = tail.Split('\n');
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string ln = lines[i];
+                if (!ln.Contains("\"event_msg\"", StringComparison.Ordinal)) continue;
+                if (!ln.Contains("\"task_started\"", StringComparison.Ordinal)
+                    && !ln.Contains("\"task_complete\"", StringComparison.Ordinal)
+                    && !ln.Contains("\"turn_aborted\"", StringComparison.Ordinal))
+                    continue;
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(ln);
+                    if (!doc.RootElement.TryGetProperty("payload", out var payload)) continue;
+                    string? type = payload.TryGetProperty("type", out var tEl) ? tEl.GetString() : null;
+                    string? turnId = payload.TryGetProperty("turn_id", out var tidEl) && tidEl.ValueKind == System.Text.Json.JsonValueKind.String
+                        ? tidEl.GetString()
+                        : (payload.TryGetProperty("root_turn_id", out var rtidEl) && rtidEl.ValueKind == System.Text.Json.JsonValueKind.String
+                            ? rtidEl.GetString() : null);
+                    if (type == "task_started")
+                        return new(ThreadLifecycleState.Running, turnId, null, mtime);
+                    if (type == "turn_aborted")
+                    {
+                        string? reason = payload.TryGetProperty("reason", out var rEl) ? rEl.GetString() : null;
+                        return new(ThreadLifecycleState.Aborted, turnId, reason, mtime);
+                    }
+                    if (type == "task_complete")
+                    {
+                        if (payload.TryGetProperty("error", out var err) && err.ValueKind == System.Text.Json.JsonValueKind.Object)
+                        {
+                            string? info = err.TryGetProperty("codex_error_info", out var infoEl) ? infoEl.GetString() : null;
+                            string? msg = err.TryGetProperty("message", out var mEl) ? mEl.GetString() : null;
+                            if (string.Equals(info, "usage_limit_exceeded", StringComparison.OrdinalIgnoreCase))
+                                return new(ThreadLifecycleState.UsageLimitExceeded, turnId, msg ?? info, mtime);
+                            return new(ThreadLifecycleState.Error, turnId, msg ?? info ?? "error", mtime);
+                        }
+                        if (payload.TryGetProperty("error", out var errPrim) && errPrim.ValueKind == System.Text.Json.JsonValueKind.String)
+                            return new(ThreadLifecycleState.Error, turnId, errPrim.GetString(), mtime);
+                        return new(ThreadLifecycleState.Completed, turnId, null, mtime);
+                    }
+                }
+                catch { }
+            }
+            return new(ThreadLifecycleState.None, null, null, mtime);
+        }
+        catch
+        {
+            return new(ThreadLifecycleState.None, null, null, DateTime.MinValue);
+        }
+    }
+
+    static bool IsThreadActivelyRunning(string id, string? preferredPath, Dictionary<string, string> rolloutIndex)
+    {
+        string? path = !string.IsNullOrWhiteSpace(preferredPath) && File.Exists(preferredPath)
+            ? preferredPath
+            : (rolloutIndex.TryGetValue(id, out var found) ? found : null);
+        if (path == null) return false;
+        var snap = ReadRolloutTailSnapshot(path);
+        if (snap.Mtime == DateTime.MinValue) return false;
+        var age = DateTime.Now - snap.Mtime;
+        if (age.TotalMinutes > ActivityInspectMinutes) return false;
+        return snap.State switch
+        {
+            ThreadLifecycleState.Running => true,
+            ThreadLifecycleState.Completed or ThreadLifecycleState.UsageLimitExceeded
+                or ThreadLifecycleState.Aborted or ThreadLifecycleState.Error => false,
+            _ => age.TotalSeconds <= RunningFreshSeconds,
+        };
     }
 
     /// <summary>
-    /// Every conversation on this machine (session_index.jsonl, id → thread_name), oldest first.
-    /// The list itself is Codex's own on-disk history and shows regardless of state.
-    /// Running = this conversation's rollout was written within RunningFreshSeconds ——正在思考/
-    /// 调用工具/回复中才会持续写盘。writer-lock 不作数：它是「会话被加载」的残留（0 字节、
-    /// 陈旧 lock 一堆），用户明文「只是打开不算运行」。Unnamed threads fall back to a short id
-    /// label. session_index keeps one row PER SESSION of a thread (one name can own hundreds of
-    /// ids) — collapse to one entry per conversation name; the freshest session represents it.
+    /// Authoritative Codex conversations on this machine. Primary source is `thread/list` via
+    /// app-server (already filtering archived/subagent/guardian threads), enriched with writer
+    /// locks (Loaded) and rollout lifecycle markers (Running). Falls back to session_index.jsonl
+    /// if the RPC call is unavailable.
     /// </summary>
     public static List<RunningThread> AllThreads()
     {
@@ -253,52 +384,103 @@ public static class CodexService
         {
             // offline: nothing exists as far as the app is concerned — an empty picker
             // beats a history list pretending to be live
-            bool codexAlive = IsCodexRunning();
-            if (!codexAlive) return result;
+            if (!IsCodexRunning()) return result;
 
             string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
             string lockDir = Path.Combine(home, "thread-writer-locks");
-            var names = ReadSessionIndexNames(home);
-            var activity = ReadRolloutActivity(Path.Combine(home, "sessions"));
-            var now = DateTime.Now;
-
-            var byName = new Dictionary<string, RunningThread>(StringComparer.OrdinalIgnoreCase);
-            var order = new List<string>();
-            foreach (var kv in names)
-            {
-                bool running = activity.TryGetValue(kv.Key, out var last)
-                    && (now - last).TotalSeconds <= RunningFreshSeconds;
-                if (!byName.TryGetValue(kv.Value, out var cur))
-                {
-                    order.Add(kv.Value);
-                    byName[kv.Value] = new RunningThread(kv.Key, kv.Value, running);
-                }
-                else
-                {
-                    // a running id is the active one; otherwise keep the first-seen id
-                    string id = running ? kv.Key : cur.Id;
-                    byName[kv.Value] = new RunningThread(id, kv.Value, cur.Running || running);
-                }
-            }
-            foreach (var n in order) result.Add(byName[n]);
-
-            // locked conversations missing from the index still get listed — but "running"
-            // is judged by rollout freshness like everyone else (lock ≠ executing)
-            if (codexAlive && Directory.Exists(lockDir))
+            var loadedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (Directory.Exists(lockDir))
             {
                 foreach (var f in Directory.EnumerateFiles(lockDir, "*.lock"))
                 {
                     string id = Path.GetFileNameWithoutExtension(f);
-                    if (id == ".coordination") continue;
-                    if (result.Exists(t => t.Id == id)) continue;
-                    bool running = activity.TryGetValue(id, out var last2)
-                        && (now - last2).TotalSeconds <= RunningFreshSeconds;
-                    result.Add(new RunningThread(id, "对话 " + id.Substring(0, Math.Min(8, id.Length)), running));
+                    if (!string.Equals(id, ".coordination", StringComparison.OrdinalIgnoreCase))
+                        loadedIds.Add(id);
                 }
             }
+
+            var rolloutIndex = IndexRolloutFiles(Path.Combine(home, "sessions"));
+            var rpcThreads = RateLimits.ListThreads(50);
+            if (rpcThreads is { Count: > 0 })
+            {
+                foreach (var th in rpcThreads)
+                {
+                    bool loaded = loadedIds.Contains(th.Id);
+                    bool running = IsThreadActivelyRunning(th.Id, th.RolloutPath, rolloutIndex);
+                    result.Add(new RunningThread(th.Id, th.Name, running, loaded));
+                }
+            }
+            else
+            {
+                var names = ReadSessionIndexNames(home);
+                var byName = new Dictionary<string, RunningThread>(StringComparer.OrdinalIgnoreCase);
+                var order = new List<string>();
+                foreach (var kv in names)
+                {
+                    if (kv.Value.Equals("Guardian review", StringComparison.OrdinalIgnoreCase)) continue;
+                    bool loaded = loadedIds.Contains(kv.Key);
+                    bool running = IsThreadActivelyRunning(kv.Key, null, rolloutIndex);
+                    if (!byName.ContainsKey(kv.Value)) order.Add(kv.Value);
+                    // keep newest entry per conversation name (session_index appends chronologically)
+                    byName[kv.Value] = new RunningThread(kv.Key, kv.Value, running, loaded);
+                }
+                order.Reverse();
+                foreach (var n in order) result.Add(byName[n]);
+            }
+
+            // Include open desktop threads that have not yet appeared in thread/list or index
+            foreach (var id in loadedIds)
+            {
+                if (result.Exists(t => string.Equals(t.Id, id, StringComparison.OrdinalIgnoreCase))) continue;
+                // Exclude obvious non-user guardian/subagent rollouts if we have no user metadata
+                if (rolloutIndex.TryGetValue(id, out var rp) && IsSubagentRollout(rp)) continue;
+                bool running = IsThreadActivelyRunning(id, null, rolloutIndex);
+                string label = B("对话 ", "Chat ") + id.Substring(0, Math.Min(8, id.Length));
+                result.Add(new RunningThread(id, label, running, Loaded: true));
+            }
+
+            // Sort order: Running first, then Loaded (open in Codex Desktop), preserving recency within tiers.
+            result = result
+                .Select((t, i) => (t, i))
+                .OrderByDescending(x => x.t.Running)
+                .ThenByDescending(x => x.t.Loaded)
+                .ThenBy(x => x.i)
+                .Select(x => x.t)
+                .ToList();
         }
         catch { }
         return result;
+    }
+
+    static bool IsSubagentRollout(string path)
+    {
+        try
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sr = new StreamReader(fs, System.Text.Encoding.UTF8);
+            string? first = sr.ReadLine();
+            return first != null && first.Contains("\"subagent\"", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    /// <summary>True if any target conversation's latest turn ended specifically due to usage_limit_exceeded.</summary>
+    public static bool AnyThreadStoppedOnLimit(IEnumerable<string> threadIds)
+    {
+        try
+        {
+            string sessions = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "sessions");
+            var rolloutIndex = IndexRolloutFiles(sessions);
+            foreach (var id in threadIds)
+            {
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                if (!rolloutIndex.TryGetValue(id, out var path)) continue;
+                if (ReadRolloutTailSnapshot(path).State == ThreadLifecycleState.UsageLimitExceeded)
+                    return true;
+            }
+        }
+        catch { }
+        return false;
     }
 
     /// <summary>Conversations currently loaded in the Codex desktop app (writer lock held).</summary>
@@ -374,17 +556,29 @@ public static class CodexService
                 var resetAt = DateTimeOffset.FromUnixTimeSeconds(long.Parse(mp.Groups[3].Value)).LocalDateTime;
 
                 double? weekly = null;
+                DateTime? weeklyResetAt = null;
                 var ms = reSecondary.Match(lines[i]);
-                if (ms.Success) weekly = double.Parse(ms.Groups[1].Value, CultureInfo.InvariantCulture);
+                if (ms.Success)
+                {
+                    weekly = double.Parse(ms.Groups[1].Value, CultureInfo.InvariantCulture);
+                    weeklyResetAt = DateTimeOffset.FromUnixTimeSeconds(long.Parse(ms.Groups[3].Value)).LocalDateTime;
+                }
                 else
                 {
                     // fall back: any non-primary window with a weekly-sized window_minutes
                     foreach (Match m in reAny.Matches(lines[i]))
                     {
                         if (long.Parse(m.Groups[2].Value) >= 10000)
-                        { weekly = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture); break; }
+                        {
+                            weekly = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                            weeklyResetAt = DateTimeOffset.FromUnixTimeSeconds(long.Parse(m.Groups[3].Value)).LocalDateTime;
+                            break;
+                        }
                     }
                 }
+
+                if (weekly >= 99 && weeklyResetAt is { } wr)
+                    resetAt = used >= 99 && resetAt > wr ? resetAt : wr;
 
                 return new RolloutLimits(used, weekly, resetAt, newestT);
             }
@@ -649,7 +843,7 @@ public static class CodexService
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 ".codex", "thread-writer-locks", threadId + ".lock");
             if (!File.Exists(lockPath))
-                return new SendResult(SendOutcome.Failed, B("队列注入：会话未在 Codex 中加载，已取消（防止消息滞留）", "Queue inject: session not loaded in Codex, cancelled to avoid stranding"));
+                return new SendResult(SendOutcome.Failed, B("队列注入：会话未在 Codex 中打开，请在 Codex 中打开该对话后重试", "Queue inject: conversation is not open in Codex; open it in Codex first"));
 
             string exe = FindCodexEngine();
             try
@@ -657,17 +851,24 @@ public static class CodexService
                 var psi = new ProcessStartInfo
                 {
                     FileName = exe,
-                    Arguments = "queue --thread " + threadId + " --message " + QuoteArg(message),
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
+                    StandardOutputEncoding = System.Text.Encoding.UTF8,
+                    StandardErrorEncoding = System.Text.Encoding.UTF8,
                     CreateNoWindow = true,
                 };
+                psi.ArgumentList.Add("queue");
+                psi.ArgumentList.Add("--thread");
+                psi.ArgumentList.Add(threadId);
+                psi.ArgumentList.Add("--message");
+                psi.ArgumentList.Add(message);
                 using var p = Process.Start(psi);
                 if (p == null) return new SendResult(SendOutcome.Failed, B("队列注入：无法启动 ", "Queue inject: cannot start ") + exe);
                 var result = await WaitForQueueExitAsync(p, TimeSpan.FromSeconds(15));
                 if (result.Outcome != SendOutcome.Sent) return result;
-                return new SendResult(SendOutcome.Sent, B("已通过队列注入（codex queue → ", "Queued (codex queue -> ") + threadId.Substring(0, 8) + B("…）", "...)") + ": " + message);
+                string shortId = threadId.Substring(0, Math.Min(8, threadId.Length));
+                return new SendResult(SendOutcome.Sent, B("已通过队列注入（codex queue → ", "Queued (codex queue -> ") + shortId + B("…）", "...)") + ": " + message);
             }
             catch (Exception e)
             {
@@ -675,8 +876,6 @@ public static class CodexService
             }
         });
     }
-
-    static string QuoteArg(string s) => "\"" + s.Replace("\"", "\\\"") + "\"";
 
     static async Task<SendResult> WaitForQueueExitAsync(Process process, TimeSpan timeout)
     {
@@ -739,9 +938,25 @@ public static class CodexService
         catch { return null; }
     }
 
-    /// <summary>Prefer the desktop engine binary (shares CODEX_HOME with npm CLI); else PATH `codex`.</summary>
+    /// <summary>Prefer the running desktop engine binary, then LocalAppData Codex bin, else PATH `codex`.</summary>
     public static string FindCodexEngine()
     {
+        try
+        {
+            foreach (var proc in Process.GetProcessesByName("codex"))
+            {
+                try
+                {
+                    string? path = proc.MainModule?.FileName;
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path)
+                        && path.Contains("OpenAI.Codex", StringComparison.OrdinalIgnoreCase))
+                        return path;
+                }
+                catch { }
+                finally { proc.Dispose(); }
+            }
+        }
+        catch { }
         try
         {
             string binRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

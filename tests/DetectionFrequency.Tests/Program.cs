@@ -22,6 +22,14 @@ static class Program
             try { return SingleInstanceChecks.Probe(args); }
             catch (Exception e) { Console.Error.WriteLine(e); return 1; }
         }
+        string isolatedSettings = Path.Combine(Path.GetTempPath(), $"codex-continue-test-{Environment.ProcessId}.json");
+        string isolatedLogs = Path.Combine(Path.GetTempPath(), $"codex-continue-test-logs-{Environment.ProcessId}.json");
+        typeof(AppSettings).GetProperty("FilePathOverride", BindingFlags.Static | BindingFlags.NonPublic)!
+            .SetValue(null, isolatedSettings);
+        typeof(MainWindow).GetProperty("LogFilePathOverride", BindingFlags.Static | BindingFlags.NonPublic)!
+            .SetValue(null, isolatedLogs);
+        if (File.Exists(isolatedSettings)) File.Delete(isolatedSettings);
+        if (File.Exists(isolatedLogs)) File.Delete(isolatedLogs);
         // Component fixtures load the real resources without running product startup.
         var startupOperations = new List<DispatcherOperation>();
         DispatcherHookEventHandler capture = (_, e) => startupOperations.Add(e.Operation);
@@ -31,11 +39,84 @@ static class Program
         foreach (var operation in startupOperations) operation.Abort();
         app.InitializeComponent();
         app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        if (args.FirstOrDefault() == "--live-diag")
+        {
+            Check("live GitHub Releases API check resolves v1.5.0 assets and reports Version 1.5.0 current", LiveDiagChecks.LiveGitHubUpdates);
+            Check("weekly quota exhaustion resolves weekly reset ETA and prevents premature 5h send", LiveDiagChecks.WeeklyQuotaRegression);
+            Check("live Codex engine RPC reads account, rate limits, threads, rollout state and queue lock guard", LiveDiagChecks.LiveCodexEngineProbe);
+            Check("update versions compare prereleases and numeric identifiers correctly", UpdateChecks.Versions);
+            Check("production startup stays quiet without a newer real release", UpdateChecks.ProductionStartup);
+            Check("release checks include Beta builds and select only compatible Windows packages", UpdateChecks.Releases);
+            Check("downloads verify integrity and preserve completed files on failure", UpdateChecks.Downloads);
+            Check("real startup notifications, manual updates and details/back preserve the active task", UpdateChecks.Surface);
+            Check("quota resume dispatches built-in continuation and unlocks when stopped", SendLifecycleChecks.Once);
+            Check("quota cycles wait for fresh limits while preserving active long tasks", SendLifecycleChecks.Cycles);
+            Check("uncertain delivery never resends and stopped callbacks cannot change a newer run", SendLifecycleChecks.DeliveryAndStop);
+            Check("queue process output and timeout are bounded without desktop input", SendLifecycleChecks.QueueProcess);
+            Check("Fluent strategy switches, queue panel and themes stay aligned in zh and en", SendLifecycleChecks.Surface);
+            Check("multi-conversation & prompt-queue slots preserve independent state, prevent duplicates and survive edits", MultiTaskChecks.SlotsAndPromptQueue);
+            Check("scenario 1: quota-resume-only uses built-in prompt across cycles and stops cleanly on completion", MultiTaskChecks.Scenario1QuotaContinueOnly);
+            Check("scenario 2: mid-task limit resumes before advancing and completion-at-limit dispatches next directly", MultiTaskChecks.Scenario2MidTaskLimitAndEdgeCase);
+            Check("scenario 3: idle start dialog, smooth 3-step relay, no-continue option and structured run log", MultiTaskChecks.Scenario3SmoothRelayAndIdleDialog);
+            Check("Beta 1.3.0 settings defaults, version parsing and UI placement", Beta13Checks.SettingsAndVersion);
+            Check("Beta 1.3.0 clear log confirmation, session vs persistent storage and date formatting", Beta13Checks.ClearConfirmAndPersistence);
+            Check("Beta 1.3.0 connect, disconnect toast, auto-reconnect and skip state machine", Beta13Checks.ConnectDisconnectReconnectAndToast);
+            Check("Beta 1.3.0 run log wording, red spans, pinned upcoming task bar and shutdown", Beta13Checks.RunPinnedTasksAndShutdown);
+            Check("Beta 1.4.0 log badge semantics, fixed timestamps, filter order/slide and pinned Task badge", Beta14Checks.LogBadgesAlignmentAndFilterSlide);
+            if (File.Exists(isolatedSettings)) try { File.Delete(isolatedSettings); } catch { }
+            if (File.Exists(isolatedLogs)) try { File.Delete(isolatedLogs); } catch { }
+            Console.WriteLine(_failures == 0 ? "PASS: 0 failed checks" : $"FAIL: {_failures} failed checks");
+            return _failures == 0 ? 0 : 1;
+        }
         if (args.FirstOrDefault() == "--release-only")
         {
             Check("Version 1.0 labels and tags compare correctly", UpdateChecks.Versions);
             Check("production startup stays quiet without a newer real release", UpdateChecks.ProductionStartup);
             Check("new real releases show the normal card and retain update/download behavior", UpdateChecks.Surface);
+            Console.WriteLine(_failures == 0 ? "PASS: 0 failed checks" : $"FAIL: {_failures} failed checks");
+            return _failures == 0 ? 0 : 1;
+        }
+        if (args.FirstOrDefault() == "--multitask-only")
+        {
+            Check("multi-conversation & prompt-queue slots preserve independent state, prevent duplicates and survive edits", MultiTaskChecks.SlotsAndPromptQueue);
+            Check("scenario 1: quota-resume-only uses built-in prompt across cycles and stops cleanly on completion", MultiTaskChecks.Scenario1QuotaContinueOnly);
+            Check("scenario 2: mid-task limit resumes before advancing and completion-at-limit dispatches next directly", MultiTaskChecks.Scenario2MidTaskLimitAndEdgeCase);
+            Check("scenario 3: idle start dialog, smooth 3-step relay, no-continue option and structured run log", MultiTaskChecks.Scenario3SmoothRelayAndIdleDialog);
+            Check("Beta 1.2 UI stays borderless and aligned across light/dark, zh/en, switches and run log", MultiTaskChecks.SurfaceAndVisuals);
+            Check("Beta 1.2 live animations stay jitter-free, aligned and lockstep at native DPI", MultiTaskChecks.LiveMotionIntegrity);
+            Console.WriteLine(_failures == 0 ? "PASS: 0 failed checks" : $"FAIL: {_failures} failed checks");
+            return _failures == 0 ? 0 : 1;
+        }
+        if (args.FirstOrDefault() == "--beta13-only")
+        {
+            Check("Beta 1.3.0 settings defaults, version parsing and UI placement", Beta13Checks.SettingsAndVersion);
+            Check("Beta 1.3.0 clear log confirmation, session vs persistent storage and date formatting", Beta13Checks.ClearConfirmAndPersistence);
+            Check("Beta 1.3.0 connect, disconnect toast, auto-reconnect and skip state machine", Beta13Checks.ConnectDisconnectReconnectAndToast);
+            Check("Beta 1.3.0 run log wording, red spans, pinned upcoming task bar and shutdown", Beta13Checks.RunPinnedTasksAndShutdown);
+            if (File.Exists(isolatedSettings)) try { File.Delete(isolatedSettings); } catch { }
+            if (File.Exists(isolatedLogs)) try { File.Delete(isolatedLogs); } catch { }
+            Console.WriteLine(_failures == 0 ? "PASS: 0 failed checks" : $"FAIL: {_failures} failed checks");
+            return _failures == 0 ? 0 : 1;
+        }
+        if (args.FirstOrDefault() == "--beta14-only")
+        {
+            Check("Beta 1.4.0 settings order, rightmost Follow System and Dark+Black contrast", Beta14Checks.SettingsOrderAndDarkBlackContrast);
+            Check("Beta 1.4.0 frosted acrylic glass cards and full-alpha restoration", Beta14Checks.FrostedAcrylicGlass);
+            Check("Beta 1.4.0 log badge semantics, fixed timestamps, filter order/slide and pinned Task badge", Beta14Checks.LogBadgesAlignmentAndFilterSlide);
+            Check("Beta 1.4.0 SmoothScroll deceleration and rounded Settings card top clipping", Beta14Checks.SmoothScrollAndRoundedCardClip);
+            if (File.Exists(isolatedSettings)) try { File.Delete(isolatedSettings); } catch { }
+            if (File.Exists(isolatedLogs)) try { File.Delete(isolatedLogs); } catch { }
+            Console.WriteLine(_failures == 0 ? "PASS: 0 failed checks" : $"FAIL: {_failures} failed checks");
+            return _failures == 0 ? 0 : 1;
+        }
+        if (args.FirstOrDefault() == "--beta145-only")
+        {
+            Check("Beta 1.4.5 minimum window size lock and native Win32/DWM window transitions", Beta145Checks.MinSizeAndNativeTransitions);
+            Check("Beta 1.4.5 settings top rounding preserves floating shadow without pop and keeps bottom breathing room", Beta145Checks.SettingsScrollShadowAndFooter);
+            Check("Beta 1.4.5 prompt focus halo unclipped, clean padding and responsive multi-line wheel scroll", Beta145Checks.InputFocusGutterAndWheelSpeed);
+            Check("Beta 1.4.5 crisp non-distorted log typography and adaptive black/white taskbar & tray icons", Beta145Checks.LogTypographyAndAdaptiveIcons);
+            if (File.Exists(isolatedSettings)) try { File.Delete(isolatedSettings); } catch { }
+            if (File.Exists(isolatedLogs)) try { File.Delete(isolatedLogs); } catch { }
             Console.WriteLine(_failures == 0 ? "PASS: 0 failed checks" : $"FAIL: {_failures} failed checks");
             return _failures == 0 ? 0 : 1;
         }
@@ -101,11 +182,11 @@ static class Program
         Check("release checks include Beta builds and select only compatible Windows packages", UpdateChecks.Releases);
         Check("downloads verify integrity and preserve completed files on failure", UpdateChecks.Downloads);
         Check("real startup notifications, manual updates and details/back preserve the active task", UpdateChecks.Surface);
-        Check("single automatic and manual sends stop, unlock and restore idle cadence", SendLifecycleChecks.Once);
-        Check("looping waits for fresh quota cycles and preserves the exact command", SendLifecycleChecks.Cycles);
+        Check("quota resume dispatches built-in continuation and unlocks when stopped", SendLifecycleChecks.Once);
+        Check("quota cycles wait for fresh limits while preserving active long tasks", SendLifecycleChecks.Cycles);
         Check("uncertain delivery never resends and stopped callbacks cannot change a newer run", SendLifecycleChecks.DeliveryAndStop);
         Check("queue process output and timeout are bounded without desktop input", SendLifecycleChecks.QueueProcess);
-        Check("loop control and formal help align in both appearances and languages; Manual Timer stays one-shot", SendLifecycleChecks.Surface);
+        Check("Fluent strategy switches, queue panel and themes stay aligned in zh and en", SendLifecycleChecks.Surface);
         Check("accent presets default, validate and persist without changing legacy preferences", AccentColorChecks.Settings);
         Check("duplicate launches notify one owner and release the guard on exit", SingleInstanceChecks.DuplicateLaunches);
         Check("concurrent launches elect one owner and recover after a crash", SingleInstanceChecks.ConcurrentAndCrashRecovery);
@@ -195,6 +276,7 @@ static class Program
             var testConversations = (ComboBox)window.FindName("ConvoPick");
             testConversations.ItemsSource = new[] { new CodexService.RunningThread("test-command", "Test conversation", false) };
             testConversations.SelectedIndex = 0;
+            ((CheckBox)window.FindName("ChkMultiPrompt")).IsChecked = true;
             ((TextBox)window.FindName("BoxPrompt")).Text = "/Continue";
             Check("Run and Stop switch cadence and lock/unlock the command editor", () =>
             {
@@ -204,9 +286,11 @@ static class Program
                 Invoke(window, "Arm");
                 Equal(TimeSpan.FromSeconds(1), timer.Interval);
                 Equal(false, ((TextBox)window.FindName("BoxPrompt")).IsEnabled);
+                Equal(true, Field<DispatcherTimer>(window, "_taskMonitorTimer").IsEnabled);
                 Invoke(window, "Disarm", "test stopped");
                 Equal(TimeSpan.FromMinutes(3), timer.Interval);
                 Equal(true, ((TextBox)window.FindName("BoxPrompt")).IsEnabled);
+                Equal(false, Field<DispatcherTimer>(window, "_taskMonitorTimer").IsEnabled);
             });
             Check("running and stop transitions use their own selected frequency", () =>
             {
@@ -231,25 +315,9 @@ static class Program
                 Equal(pending.Task, (Task)Invoke(window, "ScanAsync")!);
                 pending.SetResult();
             });
-            Check("manual send deadline is independent of a five-minute detection interval", () =>
-            {
-                SetField(window, "_scanTask", Task.CompletedTask);
-                var mode = typeof(MainWindow).GetNestedType("RunMode", BindingFlags.NonPublic)!;
-                SetField(window, "_mode", Enum.Parse(mode, "Manual"));
-                SetSeconds(Field<AppSettings>(window, "_settings"), "RunningScanSeconds", 300);
-                Invoke(window, "Arm");
-                SetField(window, "_manualSendAt", DateTime.Now.AddSeconds(20));
-                Invoke(window, "UpdateManualTimer");
-                var deadline = Field<DispatcherTimer>(window, "_manualTimer");
-                Equal(TimeSpan.FromMinutes(5), timer.Interval);
-                Equal(true, deadline.IsEnabled);
-                Equal(true, deadline.Interval.TotalSeconds > 18 && deadline.Interval.TotalSeconds <= 20);
-                Invoke(window, "Disarm", "test stopped");
-                Equal(false, deadline.IsEnabled);
-            });
             Check("settings and log use inline modes with one blue selected card", () => InlineModeChecks.Navigation(window));
             Check("mode dissolves survive rapid navigation and retain the armed draft", () => InlineModeChecks.Transitions(window));
-            Check("automatic/manual switches fade only their unique controls and keep the shared content stable", () => InlineModeChecks.RunModes(window));
+            Check("strategy switches crossfade only their content area and keep shared header controls stable", () => InlineModeChecks.RunModes(window));
             Check("mode indicator slides on two tracks, hides in the gap and accelerates long travel", () => InlineModeChecks.Slider(window));
             Check("navigation hover stays quiet and uses the hand cursor", () => InlineModeChecks.MenuHover(window));
             Check("accent cards animate, follow appearance and preserve quota and semantic ink", () => AccentColorChecks.Palette(window));
@@ -259,6 +327,23 @@ static class Program
                 QuotaMeterChecks.Run(window));
             Check("close-to-tray preserves armed work; restore and explicit Exit keep the correct lifecycle", TrayChecks.Lifecycle);
             Check("idle close keeps detection alive and Windows shutdown can still exit", TrayChecks.Idle);
+            Check("multi-conversation & prompt-queue slots preserve independent state, prevent duplicates and survive edits", MultiTaskChecks.SlotsAndPromptQueue);
+            Check("scenario 1: quota-resume-only uses built-in prompt across cycles and stops cleanly on completion", MultiTaskChecks.Scenario1QuotaContinueOnly);
+            Check("scenario 2: mid-task limit resumes before advancing and completion-at-limit dispatches next directly", MultiTaskChecks.Scenario2MidTaskLimitAndEdgeCase);
+            Check("scenario 3: idle start dialog, smooth 3-step relay, no-continue option and structured run log", MultiTaskChecks.Scenario3SmoothRelayAndIdleDialog);
+            Check("Beta 1.2 UI stays borderless and aligned across light/dark, zh/en, switches and run log", MultiTaskChecks.SurfaceAndVisuals);
+            Check("Beta 1.3.0 settings defaults, version parsing and UI placement", Beta13Checks.SettingsAndVersion);
+            Check("Beta 1.3.0 clear log confirmation, session vs persistent storage and date formatting", Beta13Checks.ClearConfirmAndPersistence);
+            Check("Beta 1.3.0 connect, disconnect toast, auto-reconnect and skip state machine", Beta13Checks.ConnectDisconnectReconnectAndToast);
+            Check("Beta 1.3.0 run log wording, red spans, pinned upcoming task bar and shutdown", Beta13Checks.RunPinnedTasksAndShutdown);
+            Check("Beta 1.4.0 settings order, rightmost Follow System and Dark+Black contrast", Beta14Checks.SettingsOrderAndDarkBlackContrast);
+            Check("Beta 1.4.0 frosted acrylic glass cards and full-alpha restoration", Beta14Checks.FrostedAcrylicGlass);
+            Check("Beta 1.4.0 log badge semantics, fixed timestamps, filter order/slide and pinned Task badge", Beta14Checks.LogBadgesAlignmentAndFilterSlide);
+            Check("Beta 1.4.0 SmoothScroll deceleration and rounded Settings card top clipping", Beta14Checks.SmoothScrollAndRoundedCardClip);
+            Check("Beta 1.4.5 minimum window size lock and native Win32/DWM window transitions", Beta145Checks.MinSizeAndNativeTransitions);
+            Check("Beta 1.4.5 settings top rounding preserves floating shadow without pop and keeps bottom breathing room", Beta145Checks.SettingsScrollShadowAndFooter);
+            Check("Beta 1.4.5 prompt focus halo unclipped, clean padding and responsive multi-line wheel scroll", Beta145Checks.InputFocusGutterAndWheelSpeed);
+            Check("Beta 1.4.5 crisp non-distorted log typography and adaptive black/white taskbar & tray icons", Beta145Checks.LogTypographyAndAdaptiveIcons);
         }
         finally
         {
@@ -268,6 +353,8 @@ static class Program
             window.Close();
             app.Shutdown();
         }
+        if (File.Exists(isolatedSettings)) try { File.Delete(isolatedSettings); } catch { }
+        if (File.Exists(isolatedLogs)) try { File.Delete(isolatedLogs); } catch { }
         Console.WriteLine($"{(_failures == 0 ? "PASS" : "FAIL")}: {_failures} failed checks");
         return _failures == 0 ? 0 : 1;
     }

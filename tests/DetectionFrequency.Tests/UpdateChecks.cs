@@ -22,15 +22,19 @@ static class UpdateChecks
 
     public static void Versions()
     {
-        Require(typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0] == "Version 1.0",
-            "The release does not display Version 1.0");
+        Require(typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0] == "Version 1.5.0",
+            "The release does not display Version 1.5.0");
         foreach (var (older, newer) in new[] { ("Beta 0.9.0", "Beta 0.9.1"), ("v0.9.1-beta.2", "v0.9.1-beta.10"),
             ("0.9.1-beta", "0.9.1"), ("0.9.2", "0.9.10"), ("0.9.1-alpha", "0.9.1-beta"),
-            ("Beta 0.9.2", "Version 1.0"), ("1.0.0-beta", "Version 1.0"), ("Version 1.0", "v1.0.1") })
+            ("Beta 0.9.2", "Version 1.0"), ("1.0.0-beta", "Version 1.0"), ("Version 1.0", "Beta 1.1"),
+            ("Beta 1.1", "Beta 1.2"), ("Beta 1.2", "Beta 1.3.0"), ("Beta 1.3.0", "Beta 1.4.0"), ("Beta 1.4.0", "Beta 1.4.5"), ("Beta 1.4.5", "Beta 1.4.6"), ("Beta 1.4.6", "1.4.6"), ("Beta 1.4.6", "Version 1.5.0"), ("Version 1.5.0", "Version 1.5.1"), ("Version 1.0", "v1.0.1") })
             Require((int)VersionType.GetMethod("CompareTo")!.Invoke(Version(older), new[] { Version(newer) })! < 0, "Incorrect version ordering: " + older + " / " + newer);
         foreach (string alias in new[] { "Version 1.0", "v1.0", "1.0", "v1.0.0" })
             Require((int)VersionType.GetMethod("CompareTo")!.Invoke(Version(alias), new[] { Version("1.0.0") })! == 0,
                 "Version 1.0 aliases compare as a different release: " + alias);
+        foreach (string alias in new[] { "Version 1.5", "Version 1.5.0", "v1.5.0", "1.5.0" })
+            Require((int)VersionType.GetMethod("CompareTo")!.Invoke(Version(alias), new[] { Version("1.5.0") })! == 0,
+                "Version 1.5.0 aliases compare as a different release: " + alias);
         Require((int)VersionType.GetMethod("CompareTo")!.Invoke(Version("v0.9.1-beta+build.2"), new[] { Version("Beta 0.9.1") })! == 0,
             "Build metadata changes version precedence");
         foreach (string invalid in new[] { "", "latest", "1", "../0.9.1", "0.9.1-beta.01" })
@@ -150,14 +154,14 @@ static class UpdateChecks
             Pump(300);
             Require(Find<FrameworkElement>(main, "UpdateToast").Visibility == Visibility.Collapsed, "Startup still forces the preview before a real check completes");
             var previousNavigation = Find<FrameworkElement>(main, "TabRow").Visibility;
-            pending.SetResult(Json("[" + Release("v1.0.1") + "]"));
+            pending.SetResult(Json("[" + Release("v1.5.1") + "]"));
             Wait(Field<Task>(main, "_updateCheckTask")); Pump(300);
             Require(Find<FrameworkElement>(main, "UpdateToast").Visibility == Visibility.Visible && !Field<UpdateRelease>(main, "_toastUpdate").IsPreview,
                 "A detected newer real release does not show its update card");
             Require(Find<TextBlock>(main, "UpdateToastTitle").Text == Loc.T("updates.available"), "The notification title differs from the requested copy");
             Capture(root, "updates-real-startup.png");
             Click(main, "BtnUpdateToastClose");
-            Pump(240);
+            Pump(420);
             Require(Find<FrameworkElement>(main, "UpdateToast").Visibility == Visibility.Collapsed, "The X does not dismiss the notification");
             Set(main, "_updateToastDismissed", false);
             Invoke(main, "ShowUpdateToast", Field<object>(main, "_toastUpdate"));
@@ -168,7 +172,7 @@ static class UpdateChecks
             var background = (Task)Invoke(main, "CheckForUpdatesAsync", false)!;
             var manual = (Task)Invoke(main, "CheckForUpdatesAsync", true)!;
             Require(calls == 2 && ReferenceEquals(background, manual), "A manual check duplicates an in-flight background request");
-            pendingManual.SetResult(Json("[" + Release("v1.0.1") + "]"));
+            pendingManual.SetResult(Json("[" + Release("v1.5.1") + "]"));
             Wait(manual);
             Pump(300);
             Require(Find<FrameworkElement>(main, "UpdatePage").Visibility == Visibility.Visible &&
@@ -187,7 +191,7 @@ static class UpdateChecks
                 Capture(root, $"updates-details-{appearance}-{lang}.png");
             }
             Click(main, "BtnUpdateBack");
-            Pump(300);
+            Pump(450);
             Require(Find<FrameworkElement>(main, "UpdatePage").Visibility == Visibility.Collapsed &&
                 Find<FrameworkElement>(main, "TabRow").Visibility == previousNavigation && Find<FrameworkElement>(main, "SplashPage").Visibility == Visibility.Visible,
                 "Back did not return to the startup screen");
@@ -201,6 +205,7 @@ static class UpdateChecks
             var pick = Find<ComboBox>(main, "ConvoPick");
             pick.ItemsSource = new[] { new CodexService.RunningThread("update-test", "Update test conversation", false) };
             pick.SelectedIndex = 0;
+            Find<CheckBox>(main, "ChkMultiPrompt").IsChecked = true;
             Find<TextBox>(main, "BoxPrompt").Text = "Update screen draft";
             Set(main, "_scanTask", Task.CompletedTask);
             Invoke(main, "Arm");

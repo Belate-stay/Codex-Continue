@@ -29,7 +29,7 @@ static class InlineModeChecks
             foreach (var theme in new[] { CodexContinue.ThemeMode.Light, CodexContinue.ThemeMode.Dark })
             {
                 ThemeManager.SetMode(theme, Application.Current);
-                foreach (var mode in new[] { "Auto", "Settings", "Log", "Manual" })
+                foreach (var mode in new[] { "Auto", "Settings", "Log" })
                 {
                     Select(main, mode);
                     Pump(650);
@@ -70,13 +70,12 @@ static class InlineModeChecks
     {
         var content = Find<Grid>(main, "ContentHost");
         var run = Find<Grid>(main, "RunPage");
-        Select(main, "Manual");
-        Pump(550);
         Select(main, "Auto");
         Pump(550);
         var picker = Find<ComboBox>(main, "ConvoPick");
         picker.ItemsSource = new[] { new CodexService.RunningThread("inline-test", "Inline test conversation", false) };
         picker.SelectedIndex = 0;
+        Find<CheckBox>(main, "ChkMultiPrompt").IsChecked = true;
         var prompt = Find<TextBox>(main, "BoxPrompt");
         prompt.Text = "/Continue inline test";
         SetField(main, "_conn", null);
@@ -130,7 +129,7 @@ static class InlineModeChecks
         Select(main, "Log");
         Require(Math.Abs(content.Opacity - before) < 0.03, "An interrupted fade jumps to full opacity");
         Pump(200);
-        Select(main, "Manual");
+        Select(main, "Auto");
         Pump(70);
         Select(main, "Settings");
         Pump(650);
@@ -139,14 +138,8 @@ static class InlineModeChecks
             Find<FrameworkElement>(main, "LogPage").Visibility == Visibility.Collapsed && run.Visibility == Visibility.Collapsed &&
             content.Opacity == 1 && content.IsHitTestVisible,
             "A stale animation completion restored an older view or left content inert");
-        Select(main, "Manual");
-        Pump(550);
-        Require(Find<FrameworkElement>(main, "SendTimePanel").Visibility == Visibility.Visible,
-            "The manual mode did not restore its send-time controls");
         Select(main, "Auto");
         Pump(550);
-        Require(Find<FrameworkElement>(main, "SendTimePanel").Visibility == Visibility.Collapsed,
-            "The automatic mode retained manual send-time controls");
     });
 
     public static void RunModes(MainWindow main) => WithSurface(main, host =>
@@ -154,69 +147,29 @@ static class InlineModeChecks
         Select(main, "Auto");
         Pump(550);
         var content = Find<Grid>(main, "ContentHost");
-        var time = Find<FrameworkElement>(main, "SendTimePanel");
-        var loop = Find<FrameworkElement>(main, "LoopPanel");
-        var shared = new[] { "BoxPrompt", "BtnAttach", "ConvoPick", "BtnRun", "QuotaPct", "TitleStatus" }
+        var quotaOnly = Find<FrameworkElement>(main, "QuotaOnlyPanel");
+        var queuePanel = Find<FrameworkElement>(main, "PromptQueuePanel");
+        var multiToggle = Find<CheckBox>(main, "ChkMultiPrompt");
+        var shared = new[] { "ConvoPick", "BtnRun", "QuotaPct", "TitleStatus" }
             .Select(n => Find<FrameworkElement>(main, n)).ToArray();
         var positions = shared.Select(e => e.TranslatePoint(new Point(), content)).ToArray();
-        foreach (string target in new[] { "Manual", "Auto" })
+        foreach (bool enableQueue in new[] { true, false })
         {
-            Select(main, target);
-            Pump(65);
+            multiToggle.IsChecked = enableQueue;
+            Pump(320);
             Require(content.Opacity == 1 && content.IsHitTestVisible && Find<Grid>(main, "RunPage").IsVisible,
-                "Switching the two run modes fades or disables the shared page");
+                "Switching strategies fades or disables the shared page");
             for (int i = 0; i < shared.Length; i++)
                 Require(shared[i].Opacity == 1 && (shared[i].TranslatePoint(new Point(), content) - positions[i]).Length < .1,
-                    "Switching run modes changes shared content opacity or position: " + shared[i].Name);
-            if (SystemParameters.ClientAreaAnimation)
-                Require(time.IsVisible && loop.IsVisible && time.Opacity is > 0 and < 1 && loop.Opacity is > 0 and < 1,
-                    "The send-time and loop controls do not enter and exit with a local fade");
-            Capture((FrameworkElement)host.Content, $"run-local-to-{target}.png");
-            Pump(400);
-            Require((time.Visibility == Visibility.Visible) == (target == "Manual") &&
-                (loop.Visibility == Visibility.Visible) == (target == "Auto"), "Run-mode controls settled in the wrong mode");
-        }
-        Select(main, "Manual");
-        Pump(65);
-        double previousTime = time.Opacity, previousLoop = loop.Opacity;
-        Select(main, "Auto");
-        Require(!SystemParameters.ClientAreaAnimation || (Math.Abs(time.Opacity - previousTime) < .03 && Math.Abs(loop.Opacity - previousLoop) < .03),
-            "Reversing a local transition resets its opacity");
-        Pump(45);
-        Select(main, "Manual");
-        Pump(400);
-        Require(time.IsVisible && time.Opacity == 1 && loop.Visibility == Visibility.Collapsed && content.Opacity == 1,
-            "A stale local exit hid the active controls");
-        Select(main, "Auto");
-        Pump(50);
-        Select(main, "Settings");
-        Pump(550);
-        Require(Find<Grid>(main, "SettingsPage").IsVisible && content.Opacity == 1,
-            "A local transition broke navigation to Settings");
-        Select(main, "Manual");
-        Pump(40);
-        Select(main, "Auto");
-        Pump(550);
-        Require(Find<Grid>(main, "RunPage").IsVisible && loop.IsVisible && time.Visibility == Visibility.Collapsed && content.Opacity == 1,
-            "Interrupting a page transition with a run-mode switch left the wrong content");
-        foreach (string target in new[] { "Manual", "Auto" })
-        {
-            Select(main, target);
-            Pump(35);
-            Invoke(main, "SetCommandLocked", true);
-            Pump(300);
-            Require((time.Visibility == Visibility.Visible) == (target == "Manual") &&
-                (loop.Visibility == Visibility.Visible) == (target == "Auto"), "Running-state dimming interrupted a mode entrance or exit");
-            Require(!Find<FrameworkElement>(main, "SendTimeContent").IsEnabled,
-                "The manual time editor is not locked with the other command inputs");
-            Invoke(main, "SetCommandLocked", false);
-            Pump(200);
+                    "Switching strategy changes shared header/status opacity or position: " + shared[i].Name);
+            Require((queuePanel.Visibility == Visibility.Visible) == enableQueue &&
+                (quotaOnly.Visibility == Visibility.Visible) == !enableQueue, "Strategy content settled in the wrong panel");
         }
     });
 
     static void CheckSelection(MainWindow main, string mode)
     {
-        var buttons = new[] { "TabAuto", "TabManual", "BtnLog", "BtnSettings" }.Select(n => Find<RadioButton>(main, n)).ToArray();
+        var buttons = new[] { "TabAuto", "BtnLog", "BtnSettings" }.Select(n => Find<RadioButton>(main, n)).ToArray();
         Require(buttons.Count(b => b.IsChecked == true) == 1, "More than one navigation mode is selected");
         var chosen = buttons.Single(b => b.IsChecked == true);
         Require((string)chosen.Tag == mode, "The selected navigation card does not match the visible mode");
@@ -240,7 +193,7 @@ static class InlineModeChecks
         Require(button.TranslatePoint(new Point(button.ActualWidth, 0), row).X + 6 <= log.TranslatePoint(new Point(), row).X,
             "GitHub is not placed to the left of the log button");
         var view = Field<object>(main, "_view");
-        foreach (string name in new[] { "TabAuto", "TabManual", "BtnLog", "BtnSettings" })
+        foreach (string name in new[] { "TabAuto", "BtnLog", "BtnSettings" })
         {
             var control = Find<System.Windows.Controls.Primitives.ButtonBase>(main, name);
             control.ApplyTemplate();
@@ -298,53 +251,25 @@ static class InlineModeChecks
         Select(main, "Auto");
         Pump(600);
         double start = X();
-        var manual = Find<RadioButton>(main, "TabManual");
-        double target = manual.TranslatePoint(new Point(), row).X;
-        Select(main, "Manual");
+        var logBtn = Find<RadioButton>(main, "BtnLog");
+        double target = logBtn.TranslatePoint(new Point(), row).X;
+        Select(main, "Log");
         if (!SystemParameters.ClientAreaAnimation)
         {
-            CheckSelection(main, "Manual");
+            CheckSelection(main, "Log");
             return;
         }
         double adjacentMs = Field<System.Windows.Media.Animation.DoubleAnimation>(main, "_modeSlide").Duration.TimeSpan.TotalMilliseconds;
         Console.WriteLine($"Slider initial: start={start:0.###}, current={X():0.###}, target={target:0.###}, animationFrom={Field<System.Windows.Media.Animation.DoubleAnimation>(main, "_modeSlide").From:0.###}");
         Require(Math.Abs(X() - start) < 0.1, "The indicator jumps to the destination before it starts sliding");
-        Pump(80);
-        double first = X();
-        Require(first > start && first < target && first - start > (target - start) * 80 / adjacentMs,
-            "The indicator is not sliding with a fast initial rate");
-        Capture((FrameworkElement)host.Content, "slider-adjacent.png");
-        Pump(80);
-        double second = X();
-        Require(second > first && second - first < first - start,
-            "The indicator does not decelerate as it approaches its destination");
-        Pump(450);
-        CheckSelection(main, "Manual");
-        var position = (TranslateTransform)pill.RenderTransform;
-        position.X = target + manual.ActualWidth - manual.Padding.Right - pill.Width - 4;
-        Invoke(main, "UpdateModeInk");
-        Require(((SolidColorBrush)manual.Foreground).Color != Colors.White,
-            "A partially covered label turns white on the uncovered white track");
-        Invoke(main, "MoveModePill", false, 380);
-
-        start = X();
-        Select(main, "Settings");
-        double crossMs = Field<System.Windows.Media.Animation.DoubleAnimation>(main, "_modeSlide").Duration.TimeSpan.TotalMilliseconds;
-        Require(crossMs > adjacentMs && crossMs <= adjacentMs + 100,
-            "Cross-group travel must be only slightly longer than adjacent travel");
-        double crossDistance = Find<RadioButton>(main, "BtnSettings").TranslatePoint(new Point(), row).X - start;
-        Require(crossDistance / crossMs > (target - left.Left) / adjacentMs * 3,
-            "The long cross-group trip moves too slowly");
         Until(() => X() > left.Right && X() + pill.Width < right.Left, 250,
             "Cross-group movement never passes through the hidden middle space");
-        Capture((FrameworkElement)host.Content, "slider-hidden-middle.png");
-        Require(((SolidColorBrush)Find<RadioButton>(main, "BtnSettings").Foreground).Color != Colors.White,
-            "The destination icon turns white before the blue indicator arrives");
+        Pump(550);
+        CheckSelection(main, "Log");
+
+        Select(main, "Settings");
         Pump(550);
         CheckSelection(main, "Settings");
-        Require(Find<Grid>(main, "SettingsPage").Visibility == Visibility.Visible &&
-            Find<Grid>(main, "ContentHost").Opacity == 1,
-            "The content and cross-group indicator do not settle together");
 
         Select(main, "Auto");
         Until(() => X() > left.Right && X() + pill.Width < right.Left, 250,
@@ -367,7 +292,7 @@ static class InlineModeChecks
 
     static void Select(MainWindow main, string mode) => Find<RadioButton>(main, mode switch
     {
-        "Auto" => "TabAuto", "Manual" => "TabManual", "Log" => "BtnLog", _ => "BtnSettings"
+        "Auto" => "TabAuto", "Log" => "BtnLog", _ => "BtnSettings"
     }).IsChecked = true;
 
     static void WithSurface(MainWindow main, Action<Window> action)

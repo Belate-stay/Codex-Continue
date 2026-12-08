@@ -25,13 +25,34 @@ public static partial class ThemeManager
                 @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency", 1) is int value && value != 0;
         AnimateSurfaces = animate && SystemParameters.ClientAreaAnimation;
         bool glass = TransparencyEnabled, dark = IsDark();
-        Color canvas = (Color)app.FindResource("Canvas"), well = (Color)app.FindResource("Well");
-        PaintBrush(app, "WindowCanvasBrush", Alpha(canvas, glass ? (byte)(dark ? 80 : 60) : (byte)255), AnimateSurfaces);
+        Color canvas = (Color)app.FindResource("Canvas");
+        Color well = (Color)app.FindResource("Well");
+        Color pill = (Color)app.FindResource("Pill");
+        Color track = (Color)app.FindResource("Track");
+        Color surfHover = (Color)app.FindResource("SurfaceHover");
+        Color surfPressed = (Color)app.FindResource("SurfacePressed");
+
+        PaintBrush(app, "WindowCanvasBrush", Alpha(canvas, glass ? (byte)(dark ? 64 : 42) : (byte)255), AnimateSurfaces);
         PaintBrush(app, "PageCanvasBrush", Alpha(canvas, glass ? (byte)0 : (byte)255), AnimateSurfaces);
-        PaintBrush(app, "WellBrush", Alpha(well, glass ? (byte)(dark ? 208 : 200) : (byte)255), AnimateSurfaces);
-        PaintBrush(app, "CardShadowBrush", Alpha(well, glass ? (byte)44 : (byte)255), AnimateSurfaces);
-        PaintBrush(app, "TextSecondaryBrush", glass ? (Color)ColorConverter.ConvertFromString(dark ? "#BBC1CC" : "#505866") : (Color)app.FindResource("TextSecondary"), AnimateSurfaces);
-        PaintBrush(app, "TextTertiaryBrush", glass ? (Color)ColorConverter.ConvertFromString(dark ? "#A5AFBD" : "#586270") : (Color)app.FindResource("TextTertiary"), AnimateSurfaces);
+        PaintBrush(app, "WellBrush", Alpha(well, glass ? (byte)(dark ? 148 : 158) : (byte)255), AnimateSurfaces);
+        PaintBrush(app, "PillBrush", Alpha(pill, glass ? (byte)(dark ? 188 : 184) : (byte)255), AnimateSurfaces);
+        PaintBrush(app, "CanvasBrush", Alpha(canvas, glass ? (byte)(dark ? 124 : 130) : (byte)255), AnimateSurfaces);
+        PaintBrush(app, "TrackBrush", Alpha(track, glass ? (byte)(dark ? 144 : 138) : (byte)255), AnimateSurfaces);
+        PaintBrush(app, "SurfaceHoverBrush", Alpha(surfHover, glass ? (byte)(dark ? 168 : 168) : (byte)255), AnimateSurfaces);
+        PaintBrush(app, "SurfacePressedBrush", Alpha(surfPressed, glass ? (byte)(dark ? 184 : 176) : (byte)255), AnimateSurfaces);
+        PaintBrush(app, "CardShadowBrush", Alpha(well, glass ? (byte)(dark ? 58 : 36) : (byte)255), AnimateSurfaces);
+        PaintBrush(app, "CardGlassSheenBrush",
+            glass ? Color.FromArgb(dark ? (byte)18 : (byte)76, 255, 255, 255) : Color.FromArgb(0, 255, 255, 255),
+            AnimateSurfaces);
+        PaintBrush(app, "TextPrimaryBrush",
+            glass ? (Color)ColorConverter.ConvertFromString(dark ? "#F7F9FD" : "#11151E") : (Color)app.FindResource("TextPrimary"),
+            AnimateSurfaces);
+        PaintBrush(app, "TextSecondaryBrush",
+            glass ? (Color)ColorConverter.ConvertFromString(dark ? "#CDD5E2" : "#3E4656") : (Color)app.FindResource("TextSecondary"),
+            AnimateSurfaces);
+        PaintBrush(app, "TextTertiaryBrush",
+            glass ? (Color)ColorConverter.ConvertFromString(dark ? "#AEB8C9" : "#566070") : (Color)app.FindResource("TextTertiary"),
+            AnimateSurfaces);
     }
 
     static Color Alpha(Color color, byte alpha) => Color.FromArgb(alpha, color.R, color.G, color.B);
@@ -45,7 +66,7 @@ public static partial class ThemeManager
         else brush!.Color = from;
         // Publish an unfrozen animated brush so interrupted fades continue from the displayed color.
         brush!.BeginAnimation(SolidColorBrush.ColorProperty,
-            new ColorAnimation(animate ? from : color, color, TimeSpan.FromMilliseconds(animate ? 320 : 0))
+            new ColorAnimation(animate ? from : color, color, TimeSpan.FromMilliseconds(animate ? 160 : 0))
                 { EasingFunction = Motion.SettleOut });
         if (replace) app.Resources[key] = brush;
     }
@@ -81,6 +102,14 @@ public static partial class ThemeManager
                 ApplySurfaceBrushes(app, animate: false);
             }
             ThemeChanged?.Invoke();
+            SystemThemeChanged?.Invoke();
         }));
+    }
+
+    static void NotifySystemThemeChanged()
+    {
+        var app = Application.Current;
+        if (app == null || app.Dispatcher.HasShutdownStarted) return;
+        app.Dispatcher.BeginInvoke(new Action(() => SystemThemeChanged?.Invoke()));
     }
 }

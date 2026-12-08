@@ -12,7 +12,7 @@ using CodexContinue;
 static class AccentColorChecks
 {
     const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
-    static readonly string[] Presets = { "system", "blue", "black", "green", "gray", "pink" };
+    static readonly string[] Presets = { "blue", "black", "green", "gray", "pink", "system" };
 
     public static void Settings()
     {
@@ -62,7 +62,8 @@ static class AccentColorChecks
                 Require(Same(Ink("CaptionCloseHoverBrush"), Color.FromRgb(196, 43, 28)), "The Close highlight is not red independently of the accent");
                 var fixedColors = fixedKeys.Select(Ink).ToArray();
                 Invoke(main, "AddLogEntry", "Palette special-ink sample", new[] { "special-ink" });
-                var entry = (TextBlock)((StackPanel)main.FindName("LogList")).Children[^1];
+                var logRow = (Border)((StackPanel)main.FindName("LogList")).Children[^1];
+                var entry = (TextBlock)((Grid)((StackPanel)logRow.Child).Children[0]).Children[2];
                 var logRuns = entry.Inlines.OfType<Run>().ToArray();
                 var logInk = logRuns.Select(r => ((SolidColorBrush)r.Foreground).Color).ToArray();
                 var quotaInk = ((SolidColorBrush)((TextBlock)main.FindName("QuotaPct")).Foreground).Color;
@@ -119,8 +120,8 @@ static class AccentColorChecks
             Pump(140);
             ((ScrollViewer)main.FindName("SettingsScroll")).ScrollToBottom(); Pump(80);
             var version = main.FindName("ValVersion") as TextBlock ?? throw new Exception("Missing About version row");
-            Require(version.Text == "Version 1.0" && ((TextBlock)main.FindName("LblAboutSettings")).Text == "About",
-                "About does not display the localized category and current Beta version");
+            Require(version.Text == "Version 1.5.0" && ((TextBlock)main.FindName("LblAboutSettings")).Text == "About",
+                "About does not display the localized category and current release version");
             Require(version.TranslatePoint(new Point(0, version.ActualHeight), settingsPage).Y <= settingsPage.ActualHeight - 16,
                 "The About section pushes settings outside the content viewport");
             Capture(settingsPage, "accent-Light-pink-English.png");

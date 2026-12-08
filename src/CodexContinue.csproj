@@ -12,8 +12,8 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <Version>1.0.0</Version>
-    <InformationalVersion>Version 1.0</InformationalVersion>
+    <Version>1.5.0</Version>
+    <InformationalVersion>Version 1.5.0</InformationalVersion>
     <Product>Codex-Continue</Product>
   </PropertyGroup>
 
@@ -21,6 +21,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WindowsForms" />
     <Resource Include="app.ico" />
+    <Resource Include="app-white.ico" />
     <Resource Include="Assets\OpenAI.svg" />
     <Resource Include="Fonts\HFSandBeach-2.ttf" />
     <Resource Include="Fonts\SourceHanSansCN-Medium.ttf" />

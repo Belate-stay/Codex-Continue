@@ -10,7 +10,7 @@ public sealed class ReleaseVersion : IComparable<ReleaseVersion>
     public static ReleaseVersion? Parse(string value)
     {
         value = Regex.Replace(value.Trim(), @"^Version\s+", "", RegexOptions.IgnoreCase);
-        value = Regex.Replace(value.Trim(), @"^Beta\s+(\d+\.\d+\.\d+)$", "$1-beta", RegexOptions.IgnoreCase).TrimStart('v', 'V');
+        value = Regex.Replace(value.Trim(), @"^Beta\s+(\d+\.\d+(?:\.\d+)?)$", "$1-beta", RegexOptions.IgnoreCase).TrimStart('v', 'V');
         value = Regex.Replace(value, @"^(\d+)\.(\d+)(?=$|[-+])", "$1.$2.0");
         var match = Regex.Match(value, @"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$");
         if (!match.Success || !Version.TryParse(string.Join('.', match.Groups[1].Value, match.Groups[2].Value, match.Groups[3].Value), out var core)) return null;

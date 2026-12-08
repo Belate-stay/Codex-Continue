@@ -14,12 +14,13 @@ static class CommandFormChecks
     {
         var prompt = (TextBox)main.FindName("BoxPrompt");
         var combo = (ComboBox)main.FindName("ConvoPick");
+        var quotaToggle = (CheckBox)main.FindName("ChkQuotaContinue");
+        var multiToggle = (CheckBox)main.FindName("ChkMultiPrompt");
         var run = (Button)main.FindName("BtnRun");
-        string originalText = prompt.Text;
         var originalThreads = Field<List<CodexService.RunningThread>>(main, "_threads");
         try
         {
-            Require(prompt.Text == "/Continue", "The initial command is not /Continue");
+            Require(quotaToggle.IsChecked == true && multiToggle.IsChecked == false, "Initial strategy defaults changed");
             Invoke(main, "ApplyLoc");
             var first = new CodexService.RunningThread("test-a", "First", true);
             var chosen = new CodexService.RunningThread("test-b", "Chosen", false);
@@ -37,19 +38,28 @@ static class CommandFormChecks
 
             combo.SelectedIndex = 1;
             Require(run.IsEnabled && Field<string?>(main, "_targetThreadId") == chosen.Id,
-                "An explicit conversation with the default prompt cannot run");
+                "An explicit conversation in quota-resume-only mode cannot run");
+
+            multiToggle.IsChecked = true;
             foreach (string empty in new[] { "", " \t\r\n" })
             {
                 prompt.Text = empty;
-                Require(!run.IsEnabled, "An empty or whitespace-only prompt enables Run");
+                Require(!run.IsEnabled, "An empty or whitespace-only queued prompt enables Run");
                 Invoke(main, "Arm");
-                Require(!Field<bool>(main, "_armed"), "Arming bypasses an empty prompt");
+                Require(!Field<bool>(main, "_armed"), "Arming bypasses an empty queued prompt");
             }
             Field<List<string>>(main, "_attachments").Add("test-attachment.txt");
             Require(!run.IsEnabled, "An attachment substitutes for a required prompt");
             Field<List<string>>(main, "_attachments").Clear();
-            prompt.Text = "Custom continuation";
-            Require(run.IsEnabled, "A nonempty custom prompt does not enable Run");
+            prompt.Text = "Custom queued step 1";
+            Require(run.IsEnabled, "A nonempty custom queued prompt does not enable Run");
+
+            quotaToggle.IsChecked = false;
+            multiToggle.IsChecked = false;
+            Require(!run.IsEnabled, "Disabling both strategies keeps Run enabled");
+            quotaToggle.IsChecked = true;
+            Require(run.IsEnabled, "Re-enabling quota resume does not restore Run");
+
             SetThreads(main, chosen with { Name = "Renamed" }, first);
             Require(combo.SelectedIndex == 0 && Field<string?>(main, "_targetThreadId") == chosen.Id,
                 "Refreshing a reordered list loses the exact conversation the user chose");
@@ -59,11 +69,10 @@ static class CommandFormChecks
 
             SetThreads(main, chosen);
             combo.SelectedIndex = 0;
-            prompt.Text = "/Continue";
+            multiToggle.IsChecked = false;
             Invoke(main, "Arm");
-            Require(Field<bool>(main, "_armed") && run.IsEnabled, "A complete command cannot arm");
+            Require(Field<bool>(main, "_armed") && run.IsEnabled, "A complete strategy cannot arm");
             SetThreads(main);
-            prompt.Text = ""; // A running form is read-only; simulate a refresh invalidation.
             Require(run.IsEnabled && Field<string?>(main, "_targetThreadId") == chosen.Id,
                 "A missing scan result disables Stop or replaces the armed target");
             Invoke(main, "Disarm", "test stopped");
@@ -74,7 +83,8 @@ static class CommandFormChecks
         {
             if (Field<bool>(main, "_armed")) Invoke(main, "Disarm", "test stopped");
             Field<List<string>>(main, "_attachments").Clear();
-            prompt.Text = originalText;
+            multiToggle.IsChecked = false;
+            quotaToggle.IsChecked = true;
             typeof(MainWindow).GetField("_threads", Private)!.SetValue(main, originalThreads);
             Invoke(main, "RefreshTargetThread");
         }
@@ -119,12 +129,12 @@ static class CommandFormChecks
             }
             Loc.Set(Loc.Lang.Zh);
             Invoke(main, "ApplyLoc");
-            Require(Equals(run.ToolTip, "请查看内容填写是否完整"), "The Chinese incomplete hint differs from the requested text");
+            Require(Equals(run.ToolTip, "请先选择目标对话并完善已开启策略的内容"), "The Chinese incomplete hint differs from the requested text");
             Require(Equals(((Button)main.FindName("BtnRecheck")).ToolTip, "检测Codex连接与额度"),
                 "The detection button lacks its requested hint");
             Loc.Set(Loc.Lang.En);
             Invoke(main, "ApplyLoc");
-            Require(Equals(run.ToolTip, Loc.T("cmd.incomplete")) && !Equals(run.ToolTip, "请查看内容填写是否完整"),
+            Require(Equals(run.ToolTip, Loc.T("cmd.incomplete")) && !Equals(run.ToolTip, "请先选择目标对话并完善已开启策略的内容"),
                 "The incomplete hint does not follow the selected language");
             Require(Equals(((Button)main.FindName("BtnRecheck")).ToolTip, Loc.T("cmd.recheckHint")),
                 "The detection hint does not follow the selected language");

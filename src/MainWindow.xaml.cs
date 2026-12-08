@@ -17,27 +17,34 @@ namespace CodexContinue;
 
 public partial class MainWindow : Window
 {
-    enum RunMode { Auto, Manual }
-    enum ViewMode { Auto, Manual, Log, Settings }
+    enum ViewMode { Auto, Log, Settings }
 
     /// <summary>连接三态（用户口径）：①Codex 正常=账号可读+额度可信；②连上但没网=
     /// 账号名拿不到、额度不可信；③没连上=离线。null=尚未分类（首扫前）。</summary>
     enum ConnState { Online, NoNetwork, Offline }
+    enum ConnectEntryMode { AutoSuccess, SkipConnectedNoQuota, SkipOffline }
     ConnState? _conn;
 
     readonly DispatcherTimer _scanTimer = new();
-    readonly DispatcherTimer _manualTimer = new();
+    readonly DispatcherTimer _reconnectTimer = new();
+    readonly DispatcherTimer _taskMonitorTimer = new() { Interval = TimeSpan.FromMilliseconds(2500) };
     readonly AppSettings _settings = AppSettings.Load();
     System.Threading.Tasks.Task? _scanTask;
+    bool _reconnecting;
+    bool _isDisconnected;
+    bool _disconnectToastShownForOutage;
+    int _disconnectToastRevision;
+    double? _lastLoggedAvailPct;
+    ConnState? _lastLoggedConn;
+    DateTime _lastNoNetLogAt = DateTime.MinValue;
 
     QuotaSnapshot _snap = QuotaSnapshot.Unknown("尚未检测");
     List<CodexService.RunningThread> _threads = new();
     RateLimitsClient.AccountInfo? _account;
+    RateLimitsClient.AccountInfo? _prefetchedAccount;
 
-    RunMode _mode = RunMode.Auto;
     ViewMode _view = ViewMode.Auto;
     int _viewRevision;
-    int _runModeRevision;
     readonly MorphRunner _settingsMorph;
     readonly MorphRunner _logMorph;
     readonly RadioButton[] _modeButtons;
@@ -45,17 +52,21 @@ public partial class MainWindow : Window
     bool _updatingNavigation;
     bool _armed;
     bool _sending;
+    bool _monitoringTasks;
     int _runRevision;
     Func<string, string?, System.Threading.Tasks.Task<CodexService.SendResult>> _sendQueued = CodexService.QueueSend;
     Func<string, System.Threading.Tasks.Task<CodexService.SendResult>> _sendFallback = message => CodexService.SendContinue(message);
+    Func<string?, CodexService.ThreadTurnSnapshot> _readTurnSnapshot = CodexService.ReadThreadTurnSnapshot;
+    Func<bool> _probeCodexRunning = CodexService.IsCodexRunning;
+    Func<QuotaSnapshot> _probeQuota = CodexService.ReadQuota;
+    Func<RateLimitsClient.AccountInfo?> _probeAccount = CodexService.ReadAccount;
+    Func<List<CodexService.RunningThread>> _probeThreads = CodexService.AllThreads;
+    Func<DateTime> _clock = () => DateTime.Now;
+    TimeSpan _completionDebounce = TimeSpan.FromSeconds(3);
     bool _firedThisCycle;
-    int _sendAttempts;
-    int _blockedAttempts;
     DateTime _retryAfter = DateTime.MinValue;
-    DateTime? _manualSendAt;
-    bool _sendTimeTouched;            // user edited the manual send time; stop auto-filling from ResetAt
-    DateTime? _exhaustedAt;           // auto mode: when the current exhaustion started
-    DateTime? _target;                // auto mode: estimated recovery moment
+    DateTime? _exhaustedAt;           // when the current exhaustion started
+    DateTime? _target;                // estimated recovery moment
     bool _sawExhausted;
     bool _loading;                    // guards radio Checked events during init
     bool _scanning;                   // recheck button busy guard
@@ -70,6 +81,8 @@ public partial class MainWindow : Window
     int _revealDelayMs;               // entry-from-connect: delay reveal so the slide uncovers the churn
     bool _foundPending;               // connect page: Codex found, waiting out the 5s floor
     QuotaSnapshot? _prefetched;       // quota read during the connect page, ready at entry
+    List<CodexService.RunningThread>? _prefetchedThreads;
+    bool _threadsPrefetched;
 
     readonly DispatcherTimer _connectTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     DateTime _connectDeadline;
@@ -81,17 +94,23 @@ public partial class MainWindow : Window
 
     string? _targetThreadId;
     string _targetThreadName = "";
-    readonly List<string> _attachments = new();
+    List<string> _attachments = new();
     bool _forceClose;
     bool _started;
     TrayIcon? _tray;
+    System.Drawing.Icon? _taskbarIconBig;
+    System.Drawing.Icon? _taskbarIconSmall;
+    readonly Action _onSystemThemeChanged;
+    internal bool IsUsingWhiteTaskbarIcon { get; private set; }
 
     public MainWindow()
     {
         InitializeComponent();
+        _onSystemThemeChanged = ApplySystemTaskbarIcon;
+        ThemeManager.SystemThemeChanged += _onSystemThemeChanged;
         _settingsMorph = new MorphRunner(IconGear, MorphIcons.Settings, MorphIcons.Settings2);
         _logMorph = new MorphRunner(IconLog, MorphIcons.ScrollText, MorphIcons.FileText);
-        _modeButtons = new[] { TabAuto, TabManual, BtnLog, BtnSettings };
+        _modeButtons = new[] { TabAuto, BtnLog, BtnSettings };
         UpdateNavigation(animate: false);
 
         // no opacity fade-in: a semi-transparent window shows whatever sits behind it
@@ -104,7 +123,11 @@ public partial class MainWindow : Window
         LayoutRoot.Loaded += (_, _) => UpdateMaterialCoverage();
         SplashPage.IsVisibleChanged += (_, _) => UpdateMaterialCoverage();
         ConnectPage.IsVisibleChanged += (_, _) => UpdateMaterialCoverage();
-        BoxPrompt.Text = "/Continue";
+        TaskTabsPanel.SizeChanged += (_, _) => { if (!IsTaskTabsAnimating) PositionTaskTabPill(animate: false); };
+        PromptStepsPanel.SizeChanged += (_, _) => { if (!IsPromptStepsAnimating) PositionPromptStepPill(animate: false); };
+        AttachRowGrid.SizeChanged += (_, _) => UpdatePromptBoxHeight();
+        InitTasks();
+        LoadPersistedLogs();
         QuotaFill.Background = _quotaInk;
         QuotaPct.Foreground = _quotaInk;
         QuotaSign.Foreground = _quotaInk;
@@ -112,7 +135,9 @@ public partial class MainWindow : Window
         PreviewMouseDown += Root_PreviewMouseDown;
 
         _scanTimer.Tick += (_, _) => _ = ScanAsync();
-        _manualTimer.Tick += ManualTimer_Tick;
+        _reconnectTimer.Tick += (_, _) => _ = ReconnectTickAsync();
+        _connectTimer.Tick += ConnectTick;
+        _taskMonitorTimer.Tick += async (_, _) => await PollTaskLifecyclesAsync();
 
         SourceInitialized += (_, _) =>
         {
@@ -124,6 +149,7 @@ public partial class MainWindow : Window
             HwndSource.FromHwnd(hwnd)?.AddHook(WndProc);
             FitInitialWindowToMonitor(hwnd);
             _tray = new TrayIcon(RestoreFromTray, SettingsFromTray, ToggleRunFromTray, ExitFromTray);
+            ApplySystemTaskbarIcon();
             UpdateCommandState();
         };
 
@@ -145,7 +171,6 @@ public partial class MainWindow : Window
             // SplashEnter fade mid-flight = the "too fast + flicker" users saw)
             TitleIcon.Visibility = Visibility.Collapsed;
             TitleName.Visibility = Visibility.Collapsed;
-            _connectTimer.Tick += ConnectTick;
             UpdateScanInterval();
             StartUpdateCheck();
         };
@@ -170,12 +195,20 @@ public partial class MainWindow : Window
             _updates.Dispose();
             Application.Current.SessionEnding -= App_SessionEnding;
             _scanTimer.Stop();
-            _manualTimer.Stop();
+            _reconnectTimer.Stop();
+            _taskMonitorTimer.Stop();
             _connectTimer.Stop();
             StopLoadingDots();
             StopQuotaDigits();
             CompositionTarget.Rendering -= ModePill_Rendering;
+            CompositionTarget.Rendering -= LogFilterPill_Rendering;
+            ThemeManager.SystemThemeChanged -= _onSystemThemeChanged;
+            _taskbarIconBig?.Dispose();
+            _taskbarIconSmall?.Dispose();
+            _taskbarIconBig = null;
+            _taskbarIconSmall = null;
             _tray?.Dispose();
+            CodexService.Shutdown();
             Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
         };
 
@@ -186,13 +219,54 @@ public partial class MainWindow : Window
         };
     }
 
+    internal void ApplySystemTaskbarIcon()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(ApplySystemTaskbarIcon));
+            return;
+        }
+        bool lightTaskbar = ThemeManager.SystemUsesLightTheme();
+        IsUsingWhiteTaskbarIcon = !lightTaskbar;
+        var uri = new Uri($"pack://application:,,,/CodexContinue;component/{(lightTaskbar ? "app.ico" : "app-white.ico")}", UriKind.Absolute);
+        Icon = System.Windows.Media.Imaging.BitmapFrame.Create(
+            uri,
+            System.Windows.Media.Imaging.BitmapCreateOptions.PreservePixelFormat,
+            System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            var bigInfo = Application.GetResourceStream(uri);
+            var smallInfo = Application.GetResourceStream(uri);
+            if (bigInfo != null && smallInfo != null)
+            {
+                using var bigStream = bigInfo.Stream;
+                using var smallStream = smallInfo.Stream;
+                var newBig = new System.Drawing.Icon(bigStream, 48, 48);
+                var newSmall = new System.Drawing.Icon(smallStream, 16, 16);
+                Native.SendMessage(hwnd, Native.WM_SETICON, (IntPtr)Native.ICON_BIG, newBig.Handle);
+                Native.SendMessage(hwnd, Native.WM_SETICON, (IntPtr)Native.ICON_SMALL, newSmall.Handle);
+                _taskbarIconBig?.Dispose();
+                _taskbarIconSmall?.Dispose();
+                _taskbarIconBig = newBig;
+                _taskbarIconSmall = newSmall;
+            }
+        }
+        _tray?.ApplySystemTheme(lightTaskbar);
+    }
+
     // ---------- native window ----------
     IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         if (msg == Native.WM_DWMCOLORIZATIONCOLORCHANGED && ThemeManager.Accent == "system")
             Dispatcher.BeginInvoke(new Action(() => ThemeManager.SetAccent("system", Application.Current)));
-        if (msg == Native.WM_SETTINGCHANGE && WindowState == WindowState.Maximized)
-            Dispatcher.BeginInvoke(new Action(UpdateMaximizedInsets), DispatcherPriority.Loaded);
+        if (msg == Native.WM_SETTINGCHANGE)
+        {
+            if (WindowState == WindowState.Maximized)
+                Dispatcher.BeginInvoke(new Action(UpdateMaximizedInsets), DispatcherPriority.Loaded);
+            Dispatcher.BeginInvoke(new Action(ApplySystemTaskbarIcon));
+        }
         if (msg == Native.WM_GETMINMAXINFO) // use this monitor's physical work-area bounds, including negative origins
         {
             var mmi = Marshal.PtrToStructure<Native.MINMAXINFO>(lParam);
@@ -213,7 +287,7 @@ public partial class MainWindow : Window
         return IntPtr.Zero;
     }
 
-    void BtnMin_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    void BtnMin_Click(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
 
     // curvy-crab hover: the twin bars sweep in from opposite edges (default ease,
     // same both ways). 250ms — 用户：速率放快、一放上就立即播
@@ -231,15 +305,20 @@ public partial class MainWindow : Window
                 new DoubleAnimation(0, TimeSpan.FromMilliseconds(250)) { EasingFunction = Motion.EaseDefault });
     }
 
-    void BtnClose_Click(object sender, RoutedEventArgs e) => Close();
+    void BtnClose_Click(object sender, RoutedEventArgs e) => SystemCommands.CloseWindow(this);
 
     internal void RestoreFromTray()
     {
         if (_forceClose) return;
+        var hwnd = new WindowInteropHelper(this).Handle;
         Show();
-        if (WindowState == WindowState.Minimized) WindowState = _stateBeforeMinimize;
+        if (WindowState == WindowState.Minimized)
+        {
+            if (hwnd != IntPtr.Zero) Native.ShowWindow(hwnd, Native.SW_RESTORE);
+            if (WindowState != _stateBeforeMinimize) WindowState = _stateBeforeMinimize;
+        }
         Activate();
-        CodexService.ForceForeground(new WindowInteropHelper(this).Handle);
+        CodexService.ForceForeground(hwnd);
     }
 
     void ExitFromTray()
@@ -274,20 +353,34 @@ public partial class MainWindow : Window
 
     void BoxPrompt_TextChanged(object sender, TextChangedEventArgs e)
     {
+        if (!_syncingTaskUi && ActiveTask.MultiPromptEnabled)
+        {
+            var item = ActivePromptItem;
+            item.Text = BoxPrompt.Text;
+            if (item.State == PromptItemState.Completed)
+            {
+                item.State = PromptItemState.Pending;
+                RebuildPromptSteps(animatePill: false);
+                UpdateStepOrderButtons();
+            }
+            RefreshTaskTabStatusDots();
+            SaveTasks();
+        }
         UpdatePromptHint();
         UpdateCommandState();
     }
 
-    bool CommandIsComplete => ConvoPick.SelectedItem is CodexService.RunningThread
-        && !string.IsNullOrWhiteSpace(BoxPrompt.Text);
+    bool CommandIsComplete => AllTasksValid;
 
     void UpdateCommandState()
     {
         if (!_armed)
         {
-            var selected = ConvoPick.SelectedItem as CodexService.RunningThread;
-            _targetThreadId = selected?.Id;
-            _targetThreadName = selected?.Name ?? "";
+            var primary = IsTaskRunnable(ActiveTask)
+                ? ActiveTask
+                : TaskList.FirstOrDefault(IsTaskRunnable);
+            _targetThreadId = primary?.ThreadId;
+            _targetThreadName = primary?.ThreadName ?? "";
         }
         bool enabled = _armed || CommandIsComplete;
         BtnRun.IsEnabled = enabled;
@@ -295,17 +388,30 @@ public partial class MainWindow : Window
         _tray?.UpdateState(_armed, enabled);
     }
 
+    int _promptHintRev;
+
     /// <summary>用户口径：蓝框只跟提示词焦点走；占位字=为空 且 未聚焦 才显示；
     /// 点击提示词以外的页面区域即收框（清键盘焦点）。
-    /// 过渡：蓝框自框缘向外延伸 2px 同步淡入（退场反向收回）——三个状态一条动画线。</summary>
+    /// 过渡：仅驱动已缓存柔和光晕层的纯 GPU Opacity（不施加 RenderTransform，避免逐帧重光栅 BlurEffect 抖动）。</summary>
     void BoxPrompt_FocusChanged(object sender, RoutedEventArgs e)
     {
         bool focused = BoxPrompt.IsKeyboardFocusWithin;
-        var d = TimeSpan.FromMilliseconds(focused ? 150 : 120); // 秒值曾误写进毫秒参数（0.15ms）=过渡硬闪
-        PromptRing.BeginAnimation(OpacityProperty,
-            new DoubleAnimation(focused ? 1 : 0, d) { EasingFunction = Motion.SoftOut });
-        PromptRing.BeginAnimation(MarginProperty,
-            new ThicknessAnimation(new Thickness(focused ? -2 : 0), d) { EasingFunction = Motion.SoftOut });
+        double targetOpacity = focused ? 0.85 : 0;
+        if (!IsLoaded || !SystemParameters.ClientAreaAnimation)
+        {
+            PromptRing.BeginAnimation(OpacityProperty, null);
+            PromptRing.Opacity = targetOpacity;
+        }
+        else
+        {
+            double fromOpacity = PromptRing.Opacity;
+            var anim = new DoubleAnimation(fromOpacity, targetOpacity, TimeSpan.FromMilliseconds(focused ? 300 : 260))
+            {
+                EasingFunction = focused ? Motion.QuartOut : Motion.SoftOut,
+            };
+            Timeline.SetDesiredFrameRate(anim, 240);
+            PromptRing.BeginAnimation(OpacityProperty, anim);
+        }
         UpdatePromptHint();
     }
 
@@ -326,10 +432,58 @@ public partial class MainWindow : Window
         return false;
     }
 
-    void UpdatePromptHint() =>
-        PromptHint.Visibility = BoxPrompt.Text.Length == 0 && !BoxPrompt.IsKeyboardFocusWithin
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+    void UpdatePromptHint()
+    {
+        bool show = BoxPrompt.Text.Length == 0 && !BoxPrompt.IsKeyboardFocusWithin;
+        int rev = ++_promptHintRev;
+        if (PromptHint.RenderTransform is not TranslateTransform tt || tt.IsFrozen)
+        {
+            tt = new TranslateTransform();
+            PromptHint.RenderTransform = tt;
+        }
+        if (!IsLoaded || !SystemParameters.ClientAreaAnimation)
+        {
+            PromptHint.BeginAnimation(OpacityProperty, null);
+            tt.BeginAnimation(TranslateTransform.YProperty, null);
+            tt.Y = 0;
+            PromptHint.Opacity = show ? 1 : 0;
+            PromptHint.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            return;
+        }
+        if (show)
+        {
+            bool wasHidden = PromptHint.Visibility != Visibility.Visible;
+            double fromOp = wasHidden ? 0 : PromptHint.Opacity;
+            double fromY = wasHidden ? 4 : tt.Y;
+            PromptHint.Visibility = Visibility.Visible;
+            var opAnim = new DoubleAnimation(fromOp, 1, TimeSpan.FromMilliseconds(260)) { EasingFunction = Motion.QuartOut };
+            var yAnim = new DoubleAnimation(fromY, 0, TimeSpan.FromMilliseconds(260)) { EasingFunction = Motion.QuartOut };
+            Timeline.SetDesiredFrameRate(opAnim, 240);
+            Timeline.SetDesiredFrameRate(yAnim, 240);
+            PromptHint.BeginAnimation(OpacityProperty, opAnim);
+            tt.BeginAnimation(TranslateTransform.YProperty, yAnim);
+        }
+        else if (PromptHint.Visibility == Visibility.Visible)
+        {
+            double fromOp = PromptHint.Opacity;
+            double fromY = tt.Y;
+            var fade = new DoubleAnimation(fromOp, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = Motion.SoftOut };
+            fade.Completed += (_, _) =>
+            {
+                if (rev == _promptHintRev && (BoxPrompt.Text.Length > 0 || BoxPrompt.IsKeyboardFocusWithin))
+                {
+                    PromptHint.Visibility = Visibility.Collapsed;
+                    tt.BeginAnimation(TranslateTransform.YProperty, null);
+                    tt.Y = 0;
+                }
+            };
+            var yOut = new DoubleAnimation(fromY, -4, TimeSpan.FromMilliseconds(240)) { EasingFunction = Motion.SoftOut };
+            Timeline.SetDesiredFrameRate(fade, 240);
+            Timeline.SetDesiredFrameRate(yOut, 240);
+            PromptHint.BeginAnimation(OpacityProperty, fade);
+            tt.BeginAnimation(TranslateTransform.YProperty, yOut);
+        }
+    }
 
     // ---------- localization ----------
     /// <summary>Field label = bold solid bullet + text (the old "·" middle dot read as a speck).</summary>
@@ -350,7 +504,6 @@ public partial class MainWindow : Window
     void ApplyLoc()
     {
         TabAuto.Content = Loc.T("tab.auto");
-        TabManual.Content = Loc.T("tab.manual");
         QuotaLabel.Text = Loc.T("quota.window");
         LblDetect.Text = Loc.T("quota.detectTime");
         TitleStatus.Text = Loc.T("status.title");
@@ -358,18 +511,25 @@ public partial class MainWindow : Window
         LblAccount.Text = Loc.T("status.account");
         LblConvos.Text = Loc.T("status.runningConvos");
         Application.Current.Resources["ThreadRunningText"] = Loc.T("status.threadRunning");
+        Application.Current.Resources["ThreadLoadedText"] = Loc.T("status.threadLoaded");
         Application.Current.Resources["ConversationPlaceholderText"] = Loc.T("cmd.selectConversation");
         LblQuota.Text = Loc.T("status.quota");
         LblReset.Text = Loc.T("status.reset");
         LblSource.Text = Loc.T("status.weekly");
         TitleCommand.Text = Loc.T("cmd.title");
-        SetFieldLabel(LblPrompt, Loc.T("cmd.prompt"));
-        SetFieldLabel(LblAttach, Loc.T("cmd.attachment"));
-        SetFieldLabel(LblSendTime, Loc.T("cmd.sendTime"));
         SetFieldLabel(LblConvo, Loc.T("cmd.conversation"));
-        LoopSend.Content = Loc.T("cmd.loopSend");
-        LoopHelpText.Text = Loc.T("cmd.loopHelp");
-        System.Windows.Automation.AutomationProperties.SetHelpText(LoopSend, Loc.T("cmd.loopHelp"));
+        SetFieldLabel(LblAttach, Loc.T("cmd.attachment"));
+        SetFieldLabel(LblQueueTitle, Loc.T("queue.title"));
+        LblQuotaContinue.Text = Loc.T("strategy.quotaContinue");
+        DescQuotaContinue.Text = Loc.T("strategy.quotaContinueDesc");
+        LblMultiPrompt.Text = Loc.T("strategy.multiPrompt");
+        DescMultiPrompt.Text = Loc.T("strategy.multiPromptDesc");
+        LblQuotaOnlyTitle.Text = Loc.T("strategy.quotaOnlyTitle");
+        LblBuiltinTag.Text = Loc.T("strategy.quotaOnlyBuiltinLabel");
+        TxtBuiltinContinue.Text = CodexService.BuiltInContinuePrompt();
+        LblQuotaOnlyDesc.Text = Loc.T("strategy.quotaOnlyDesc");
+        LblNoneHint.Text = Loc.T("strategy.noneHint");
+        LblNoContinueWarn.Text = Loc.T("strategy.noContinueWarn");
         BtnRecheck.Content = Loc.T("cmd.recheck");
         BtnRecheck.ToolTip = Loc.T("cmd.recheckHint");
         BtnStart.Content = Loc.T("splash.start");
@@ -407,12 +567,14 @@ public partial class MainWindow : Window
             System.Windows.Automation.AutomationProperties.SetName(option, label);
         }
         LblLang.Text = Loc.T("settings.language");
+        LblReconnectFrequency.Text = Loc.T("settings.reconnectFrequency");
+        ReconnectApplied.Text = Loc.T("settings.applied");
         LblDetectionFrequency.Text = Loc.T("settings.detectionFrequency");
         LblIdleFrequency.Text = Loc.T("settings.idle");
         LblRunningFrequency.Text = Loc.T("settings.running");
         IdleFrequencyHint.Text = Loc.T("settings.idleHint");
         FrequencyApplied.Text = Loc.T("settings.applied");
-        foreach (var panel in new Panel[] { IdleFrequencyOptions, RunningFrequencyOptions })
+        foreach (var panel in new Panel[] { ReconnectFrequencyOptions, IdleFrequencyOptions, RunningFrequencyOptions })
         {
             foreach (RadioButton option in panel.Children)
             {
@@ -421,11 +583,19 @@ public partial class MainWindow : Window
                     : seconds < 60 ? Loc.T("settings.seconds", seconds)
                     : Loc.T("settings.minutes", seconds / 60);
                 option.Content = text;
-                System.Windows.Automation.AutomationProperties.SetName(option,
-                    Loc.T(panel == IdleFrequencyOptions ? "settings.idle" : "settings.running") + ": " + text);
+                string prefixKey = panel == ReconnectFrequencyOptions ? "settings.reconnectFrequency"
+                    : panel == IdleFrequencyOptions ? "settings.idle"
+                    : "settings.running";
+                System.Windows.Automation.AutomationProperties.SetName(option, Loc.T(prefixKey) + ": " + text);
             }
         }
+        UpdateReconnectHint();
         UpdateDetectionHint();
+        LblAdvancedSettings.Text = Loc.T("settings.advanced");
+        LblLogMode.Text = Loc.T("settings.logMode");
+        LogModePersistent.Content = Loc.T("settings.logModePersistent");
+        LogModeSession.Content = Loc.T("settings.logModeSession");
+        UpdateLogModeHint();
         ThemeSystem.Content = Loc.T("settings.followSystem");
         ThemeLight.Content = Loc.T("settings.light");
         ThemeDark.Content = Loc.T("settings.dark");
@@ -433,15 +603,29 @@ public partial class MainWindow : Window
         LangZh.Content = Loc.T("settings.zh");
         LangEn.Content = Loc.T("settings.en");
         TitleLog.Text = Loc.T("log.title");
+        LogFilterAll.Content = Loc.T("log.filter.all");
+        LogFilterConn.Content = Loc.T("log.filter.conn");
+        LogFilterRun.Content = Loc.T("log.filter.run");
+        LogFilterAlert.Content = Loc.T("log.filter.alert");
         BtnClearLog.Content = Loc.T("log.clear");
         LogEmptyHint.Text = Loc.T("log.empty");
+        UpdateDisconnectToastCopy();
+        RebuildLogRowsFromEntries();
+        RefreshPinnedTaskBar();
+        UpdateLogChrome();
         _tray?.ApplyLanguage();
         HintTitle.Text = Loc.T("dialog.hintTitle");
         HintOk.Content = Loc.T("dialog.ok");
         HintCancel.Content = Loc.T("dialog.cancel");
         ApplyUpdateLoc();
         UpdateWindowCaption();
-        Dispatcher.BeginInvoke(new Action(() => UpdateNavigation(animate: false)), DispatcherPriority.Loaded);
+        RebuildTaskTabs(animatePill: false);
+        if (ActiveTask.MultiPromptEnabled) RebuildPromptSteps(animatePill: false);
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            UpdateNavigation(animate: false);
+            MoveLogFilterPill(animate: false);
+        }), DispatcherPriority.Loaded);
     }
 
     readonly System.Collections.Generic.List<Storyboard> _dotSbs = new();
@@ -541,171 +725,372 @@ public partial class MainWindow : Window
         el.BeginAnimation(UIElement.OpacityProperty,
             new DoubleAnimation(0.35, 1, Motion.Normal) { EasingFunction = Motion.DecelerateMax });
 
-    // ---------- log (blue timestamps + conversation names) ----------
-    void AddLogEntry(string message, IReadOnlyList<string> blueParts)
-    {
-        var tb = new TextBlock
-        {
-            FontFamily = (FontFamily)FindResource("BodyFont"),
-            FontSize = 12.5,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 3, 0, 3),
-        };
-        // SetResourceReference keeps runs theme-reactive (a static FindResource brush
-        // would stay light-theme ink and become invisible after a dark switch).
-        Run MakeRun(string text, string key)
-        {
-            var r = new Run(text);
-            r.SetResourceReference(Run.ForegroundProperty, key);
-            return r;
-        }
+    // ---------- scan, disconnect, reconnect & render ----------
+    static double AvailablePercentOf(QuotaSnapshot snap) =>
+        snap.UsedPercent is null ? (snap.State == QuotaState.Ready ? 100 : 0) : Math.Clamp(100 - snap.UsedPercent.Value, 0, 100);
 
-        // [HH:mm:ss] in the numeral font (HFSandBeach), per spec
-        string stamp = "[" + DateTime.Now.ToString("HH:mm:ss") + "] ";
-        var stampRun = new Run(stamp) { FontFamily = (FontFamily)FindResource("DisplayFont") };
-        stampRun.SetResourceReference(Run.ForegroundProperty, "LogAccentBrush");
-        tb.Inlines.Add(stampRun);
+    System.Threading.Tasks.Task ScanAsync() => ScanAsyncCore(manual: false);
 
-        // paint every occurrence of a blue part (times, conversation names) in blue
-        string rest = message;
-        while (rest.Length > 0)
-        {
-            int bestIdx = -1, bestLen = 0;
-            foreach (var part in blueParts)
-            {
-                if (part.Length == 0) continue;
-                int i = rest.IndexOf(part, StringComparison.Ordinal);
-                if (i >= 0 && (bestIdx < 0 || i < bestIdx)) { bestIdx = i; bestLen = part.Length; }
-            }
-            if (bestIdx < 0) { tb.Inlines.Add(MakeRun(rest, "TextPrimaryBrush")); break; }
-            if (bestIdx > 0) tb.Inlines.Add(MakeRun(rest[..bestIdx], "TextPrimaryBrush"));
-            tb.Inlines.Add(MakeRun(rest.Substring(bestIdx, bestLen), "LogAccentBrush"));
-            rest = rest[(bestIdx + bestLen)..];
-        }
-
-        LogList.Children.Add(tb);
-        LogEmptyHint.Visibility = Visibility.Collapsed;
-        while (LogList.Children.Count > 200) LogList.Children.RemoveAt(0);
-        LogScroll.ScrollToEnd();
-    }
-
-    void BtnClearLog_Click(object sender, RoutedEventArgs e)
-    {
-        LogList.Children.Clear();
-        LogEmptyHint.Visibility = Visibility.Visible;
-    }
-
-    // ---------- scan & render ----------
-    System.Threading.Tasks.Task ScanAsync()
+    System.Threading.Tasks.Task ScanAsyncCore(bool manual)
     {
         // Timer ticks and manual checks share one scan; fast polling never queues more work.
         if (_scanTask is { IsCompleted: false }) return _scanTask;
-        return _scanTask = ScanAndRescheduleAsync();
+        return _scanTask = ScanAndRescheduleAsync(manual);
     }
 
-    async System.Threading.Tasks.Task ScanAndRescheduleAsync()
+    bool IsUiLoaded => IsLoaded || LayoutRoot?.IsLoaded == true;
+
+    async System.Threading.Tasks.Task ScanAndRescheduleAsync(bool manual)
     {
         _scanTimer.Stop();
-        try { await ScanCoreAsync(); }
+        try { await ScanCoreAsync(manual); }
         finally
         {
             _scanTask = null;
             // Re-read the state: Run/Stop or a setting may have changed during the scan.
-            if (IsLoaded && !_forceClose) UpdateScanInterval();
+            if (IsUiLoaded && !_forceClose) UpdateScanInterval();
         }
     }
 
-    async System.Threading.Tasks.Task ScanCoreAsync()
+    async System.Threading.Tasks.Task ScanCoreAsync(bool manual)
     {
-        _lastDetectAt = DateTime.Now; // 用户：离线也照常显示检测时间（结果才是「未连接」）
-        var snap = await System.Threading.Tasks.Task.Run(CodexService.ReadQuota);
-        _snap = snap;
-        Render(); // land window/quota state now — the account RPC below can cold-start ~15s
-
-        // all conversations (running + idle) + account are cheap reads on the same cadence
-        var threads = await System.Threading.Tasks.Task.Run(CodexService.AllThreads);
-        _threads = threads;
-        // account 每轮现读不缓存——它是「有没有网」的判据（用户三态口径：拿不到
-        // 账号名=连上但没网），缓存会把断网误判成正常
-        _account = await System.Threading.Tasks.Task.Run(CodexService.ReadAccount);
-        _conn = snap.State == QuotaState.Unknown ? ConnState.Offline
-            : _account == null ? ConnState.NoNetwork
-            : ConnState.Online;
-
-        RefreshTargetThread();
-        if (_mode == RunMode.Manual) FillDefaultSendTime();
-        Render();
-
-        // A timed retry can recover the offline connect page after its initial handshake timed out.
-        if (ConnectPage.Visibility == Visibility.Visible && !_connectTimer.IsEnabled && snap.State != QuotaState.Unknown)
+        _lastDetectAt = _clock();
+        bool running = await System.Threading.Tasks.Task.Run(() => { try { return _probeCodexRunning(); } catch { return false; } });
+        if (!running)
         {
-            _prefetched = snap;
-            EnterMain();
+            _snap = QuotaSnapshot.Unknown(Loc.T("status.offline"));
+            _account = null;
+            _conn = ConnState.Offline;
+            _isDisconnected = true;
+            _lastLoggedConn = ConnState.Offline;
+            _lastLoggedAvailPct = null;
+
+            if (manual)
+                WriteLogBadges(new[] { LogCategory.Connect, LogCategory.Detect }, new[] { true, true }, Loc.T("log.reconnect.fail"));
+            else
+                WriteLogStatus(LogCategory.Disconnect, true, Loc.T("log.detect.disconnected"));
+
+            ShowDisconnectToast();
+            RefreshTargetThread();
+            Render();
+            RefreshPinnedTaskBar();
+            return;
         }
 
-        if (!_armed || _sending || DateTime.Now < _retryAfter) return;
+        bool wasDisconnected = _isDisconnected;
+        _isDisconnected = false;
+        _disconnectToastShownForOutage = false;
 
-        if (_mode != RunMode.Auto) return;
+        var qaTask = System.Threading.Tasks.Task.Run(() =>
+        {
+            QuotaSnapshot q = QuotaSnapshot.Unknown(Loc.T("status.offline"));
+            RateLimitsClient.AccountInfo? a = null;
+            try { q = _probeQuota(); } catch { }
+            if (q.State != QuotaState.Unknown)
+                try { a = _probeAccount(); } catch { }
+            return (q, a);
+        });
+        var tTask = System.Threading.Tasks.Task.Run(() =>
+        {
+            try { return _probeThreads(); } catch { return new List<CodexService.RunningThread>(); }
+        });
+        await System.Threading.Tasks.Task.WhenAll(qaTask, tTask);
+        var (snap, account) = qaTask.Result;
+        var threads = tTask.Result;
+
+        _snap = snap;
+        _account = account;
+        _threads = threads;
+        bool detectOk = snap.State != QuotaState.Unknown && _account != null;
+        _conn = detectOk ? ConnState.Online : ConnState.NoNetwork;
+
+        if (manual && wasDisconnected)
+        {
+            WriteLogBadges(
+                new[] { LogCategory.Connect, LogCategory.Detect },
+                new[] { false, !detectOk },
+                Loc.T(detectOk ? "log.reconnect.ok" : "log.reconnect.noNet"));
+        }
+        else if (manual)
+        {
+            if (detectOk)
+            {
+                double roundedPct = Math.Round(AvailablePercentOf(snap));
+                WriteLogStatus(LogCategory.Detect, false, Loc.T("log.detect.manualOk", $"{roundedPct:0}"), null, $"{roundedPct:0}%");
+            }
+            else
+                WriteLogStatus(LogCategory.Detect, true, Loc.T("log.detect.noNet"));
+        }
+        else if (!detectOk)
+        {
+            DateTime now = _clock();
+            if (_lastLoggedConn != ConnState.NoNetwork || (now - _lastNoNetLogAt).TotalSeconds >= 30)
+            {
+                _lastNoNetLogAt = now;
+                WriteLogStatus(LogCategory.Detect, true, Loc.T("log.detect.noNet"));
+            }
+        }
+        else
+        {
+            double roundedPct = Math.Round(AvailablePercentOf(snap));
+            if (_lastLoggedConn != ConnState.Online || _lastLoggedAvailPct == null || Math.Abs(roundedPct - _lastLoggedAvailPct.Value) >= 1)
+                WriteLogStatus(LogCategory.Detect, false, Loc.T("log.detect.updated", $"{roundedPct:0}"), null, $"{roundedPct:0}%");
+        }
+
+        _lastLoggedConn = _conn;
+        _lastLoggedAvailPct = detectOk ? Math.Round(AvailablePercentOf(snap)) : null;
+
+        RefreshTargetThread();
+        Render();
+        RefreshPinnedTaskBar();
+
+        // A timed retry can recover the offline connect page after its initial handshake timed out.
+        if (ConnectPage.Visibility == Visibility.Visible && !_connectTimer.IsEnabled && detectOk)
+        {
+            _prefetched = snap;
+            _prefetchedAccount = account;
+            _prefetchedThreads = threads;
+            EnterMainWithMode(ConnectEntryMode.AutoSuccess, emitLog: false);
+        }
+
+        if (!_armed || _sending || _clock() < _retryAfter) return;
 
         if (ShouldSendOnRecovery(snap))
         {
-            AddLogEntry(Loc.T("log.send", _targetThreadName), new[] { _targetThreadName });
             await FireAsync();
         }
-        else if (snap.State != QuotaState.Unknown && !snap.IsExhausted(DateTime.Now) && !_sawExhausted && !_firedThisCycle)
+        else if (snap.State != QuotaState.Unknown && !snap.IsExhausted(_clock()) && !_sawExhausted && !_firedThisCycle)
         {
-            // armed after the reset already happened: Codex stopped on a limit and quota is back
+            // armed after the reset already happened: any target waiting on quota or stopped on limit recovers now
             int revision = _runRevision;
-            if (await System.Threading.Tasks.Task.Run(CodexService.LastTurnIsLimitError) && _armed && revision == _runRevision)
+            var waitingIds = TaskList
+                .Where(t => !t.Completed && (t.QuotaContinueEnabled || t.WaitingForNextPromptAfterLimit) && !string.IsNullOrWhiteSpace(t.ThreadId))
+                .Select(t => t.ThreadId!)
+                .ToList();
+            bool anyStoppedOnLimit = TaskList.Any(t => !t.Completed && (t.WaitingForContinueAfterLimit || t.WaitingForNextPromptAfterLimit))
+                || (waitingIds.Count > 0 && await System.Threading.Tasks.Task.Run(() =>
+                    CodexService.AnyThreadStoppedOnLimit(waitingIds) || CodexService.LastTurnIsLimitError()));
+            if (anyStoppedOnLimit && _armed && revision == _runRevision)
             {
                 _sawExhausted = true;
-                AddLogEntry(Loc.T("log.send", _targetThreadName), new[] { _targetThreadName });
+                WriteLogStatus(LogCategory.Detect, false, Loc.T("log.quotaRecovered"));
+                RefreshPinnedTaskBar();
                 await FireAsync();
             }
         }
     }
 
+    async System.Threading.Tasks.Task ReconnectTickAsync()
+    {
+        if (!_isDisconnected || _reconnecting || _scanTask is { IsCompleted: false }) return;
+        _reconnecting = true;
+        try
+        {
+            _lastDetectAt = _clock();
+            bool running = await System.Threading.Tasks.Task.Run(() => { try { return _probeCodexRunning(); } catch { return false; } });
+            if (!running)
+            {
+                _conn = ConnState.Offline;
+                _snap = QuotaSnapshot.Unknown(Loc.T("status.offline"));
+                _account = null;
+                _lastLoggedConn = ConnState.Offline;
+                _lastLoggedAvailPct = null;
+                WriteLogBadges(new[] { LogCategory.Connect, LogCategory.Detect }, new[] { true, true }, Loc.T("log.reconnect.fail"));
+                Render();
+                return;
+            }
+
+            // Codex process is back: switch out of reconnect mode immediately (toast stays until manual X).
+            _reconnectTimer.Stop();
+            _isDisconnected = false;
+            _disconnectToastShownForOutage = false;
+
+            var qaTask = System.Threading.Tasks.Task.Run(() =>
+            {
+                QuotaSnapshot q = QuotaSnapshot.Unknown(Loc.T("status.offline"));
+                RateLimitsClient.AccountInfo? a = null;
+                try { q = _probeQuota(); } catch { }
+                if (q.State != QuotaState.Unknown)
+                    try { a = _probeAccount(); } catch { }
+                return (q, a);
+            });
+            var tTask = System.Threading.Tasks.Task.Run(() =>
+            {
+                try { return _probeThreads(); } catch { return new List<CodexService.RunningThread>(); }
+            });
+            await System.Threading.Tasks.Task.WhenAll(qaTask, tTask);
+            var (snap, account) = qaTask.Result;
+            var threads = tTask.Result;
+
+            _snap = snap;
+            _account = account;
+            _threads = threads;
+            bool detectOk = snap.State != QuotaState.Unknown && _account != null;
+            _conn = detectOk ? ConnState.Online : ConnState.NoNetwork;
+            _lastLoggedConn = _conn;
+            _lastLoggedAvailPct = detectOk ? Math.Round(AvailablePercentOf(snap)) : null;
+
+            WriteLogBadges(
+                new[] { LogCategory.Connect, LogCategory.Detect },
+                new[] { false, !detectOk },
+                Loc.T(detectOk ? "log.reconnect.ok" : "log.reconnect.noNet"));
+
+            RefreshTargetThread();
+            Render();
+            RefreshPinnedTaskBar();
+            UpdateScanInterval();
+
+            if (detectOk && _armed && !_sending && _clock() >= _retryAfter)
+            {
+                if (ShouldSendOnRecovery(snap))
+                    await FireAsync();
+            }
+        }
+        finally
+        {
+            _reconnecting = false;
+        }
+    }
+
+    void UpdateDisconnectToastCopy()
+    {
+        if (DisconnectToastTitle == null || DisconnectToastSubtitle == null || BtnDisconnectToastClose == null) return;
+        DisconnectToastTitle.Text = Loc.T("disconnect.title");
+        DisconnectToastSubtitle.Text = Loc.T("disconnect.subtitle", FormatFrequencyText(_settings.ReconnectScanSeconds));
+        BtnDisconnectToastClose.ToolTip = Loc.T("disconnect.dismiss");
+        System.Windows.Automation.AutomationProperties.SetName(BtnDisconnectToastClose, Loc.T("disconnect.dismiss"));
+    }
+
+    internal void ShowDisconnectToast()
+    {
+        if (DisconnectToast == null || _disconnectToastShownForOutage) return;
+        if (SplashPage.Visibility == Visibility.Visible || (ConnectPage.Visibility == Visibility.Visible && !_materialMainEntered))
+            return;
+        _disconnectToastShownForOutage = true;
+        ++_disconnectToastRevision;
+        UpdateDisconnectToastCopy();
+        DisconnectToast.Visibility = Visibility.Visible;
+        DisconnectToast.IsHitTestVisible = true;
+        DisconnectToast.RenderTransform = new TranslateTransform();
+        DisconnectToast.BeginAnimation(OpacityProperty, null);
+        DisconnectToast.Opacity = 1;
+        UpdateToastStackSpacing();
+        if (SystemParameters.ClientAreaAnimation)
+        {
+            DisconnectToast.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(240)) { EasingFunction = Motion.SettleOut });
+            ((TranslateTransform)DisconnectToast.RenderTransform).BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(280)) { EasingFunction = Motion.SettleOut });
+        }
+    }
+
+    internal void DismissDisconnectToast()
+    {
+        if (DisconnectToast == null) return;
+        int revision = ++_disconnectToastRevision;
+        DisconnectToast.IsHitTestVisible = false;
+        if (!SystemParameters.ClientAreaAnimation)
+        {
+            DisconnectToast.Visibility = Visibility.Collapsed;
+            UpdateToastStackSpacing();
+            return;
+        }
+        var fade = new DoubleAnimation(DisconnectToast.Opacity, 0, TimeSpan.FromMilliseconds(140)) { EasingFunction = Motion.SoftOut };
+        Timeline.SetDesiredFrameRate(fade, 240);
+        fade.Completed += (_, _) =>
+        {
+            if (revision == _disconnectToastRevision)
+            {
+                DisconnectToast.Visibility = Visibility.Collapsed;
+                UpdateToastStackSpacing();
+            }
+        };
+        DisconnectToast.BeginAnimation(OpacityProperty, fade);
+    }
+
+    void BtnDisconnectToastClose_Click(object sender, RoutedEventArgs e) => DismissDisconnectToast();
+
     bool ShouldSendOnRecovery(QuotaSnapshot snap)
     {
         if (snap.State == QuotaState.Unknown) return false;
-        bool exhausted = snap.IsExhausted(DateTime.Now);
+        DateTime now = _clock();
+        bool exhausted = snap.IsExhausted(now);
         if (_firedThisCycle)
         {
             if (!exhausted)
             {
                 _sawExhausted = false;
                 _target = null;
+                RefreshPinnedTaskBar();
                 return false;
             }
             // The same stale banner is not a new exhaustion cycle.
-            if (_sawExhausted && !(snap.ResetAt is { } next && _target is { } previous && next > previous)) return false;
+            if (_sawExhausted && _target is { } previous && !(snap.ResetAt is { } next && next > previous)) return false;
             _firedThisCycle = false;
             _sawExhausted = false;
+            foreach (var task in TaskList) if (!task.Completed) task.SentThisCycle = false;
         }
-        if (!exhausted) return _sawExhausted;
+        if (!exhausted)
+        {
+            if (_sawExhausted)
+            {
+                WriteLogStatus(LogCategory.Detect, false, Loc.T("log.quotaRecovered"));
+                RefreshPinnedTaskBar();
+                return true;
+            }
+            return false;
+        }
         if (!_sawExhausted)
         {
             _sawExhausted = true;
-            _exhaustedAt = DateTime.Now;
+            _exhaustedAt = now;
+            DateTime? estReset = snap.ResetAt ?? _exhaustedAt?.AddHours(5);
+            string resetText = estReset.HasValue ? FormatResetEta(estReset.Value, now) : Loc.T("status.none");
+            bool weeklyOnly = snap.WeeklyPercent >= 99 && (snap.UsedPercent ?? 0) < 99;
+            WriteLogStatus(LogCategory.Detect, true, Loc.T(weeklyOnly ? "log.weeklyQuotaExhausted" : "log.quotaExhausted", resetText), null, resetText);
         }
         _target = snap.ResetAt ?? _exhaustedAt?.AddHours(5);
-        return _target is { } t && DateTime.Now > t.AddMinutes(2);
+        RefreshPinnedTaskBar();
+        return _target is { } t && now > t.AddMinutes(2);
     }
 
     void RefreshTargetThread()
     {
-        // Preserve only the exact conversation the user chose; never supply a default.
-        string? keep = _targetThreadId;
-        // 用户：没有对话就整行收掉，不摆空下拉卡；有内容才正常显示
-        ConvoRow.Visibility = _threads.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        ConvoPick.ItemsSource = _threads;
-        int idx = keep == null ? -1 : _threads.FindIndex(t => t.Id == keep);
-        ConvoPick.SelectedIndex = idx;
+        foreach (var task in TaskList)
+        {
+            if (string.IsNullOrWhiteSpace(task.ThreadId)) continue;
+            var match = _threads.FirstOrDefault(t => string.Equals(t.Id, task.ThreadId, StringComparison.OrdinalIgnoreCase));
+            if (match != null) task.ThreadName = match.Name;
+        }
+        if (ConvoPick.IsDropDownOpen && ConvoPick.Items.Count > 0)
+        {
+            _pendingThreadRefresh = true;
+            RefreshTaskTabLabelsInPlace();
+            return;
+        }
+        _syncingTaskUi = true;
+        try { BindConvoPickerForActiveSlot(); }
+        finally { _syncingTaskUi = false; }
+        RefreshTaskTabLabelsInPlace();
         UpdateCommandState();
+        Dispatcher.BeginInvoke(new Action(UpdatePromptBoxHeight), DispatcherPriority.Loaded);
     }
 
     void ConvoPick_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (_syncingTaskUi) return;
+        var selected = ConvoPick.SelectedItem as CodexService.RunningThread;
+        if (selected != null)
+        {
+            ActiveTask.ThreadId = selected.Id;
+            ActiveTask.ThreadName = selected.Name;
+        }
+        else if (_threads.Count > 0)
+        {
+            ActiveTask.ThreadId = null;
+            ActiveTask.ThreadName = "";
+        }
+        RefreshTaskTabLabelsInPlace();
+        SaveTasks();
         UpdateCommandState();
     }
 
@@ -736,7 +1121,7 @@ public partial class MainWindow : Window
             if (QuotaPct.Text != pctText) { QuotaPct.Text = pctText; RefreshFade(QuotaPct); }
         }
         QuotaPct.FontFamily = offline ? OfflineHeroFont : (FontFamily)FindResource("DisplayFont");
-        QuotaPct.FontSize = offline ? 36 : 72;
+        ApplyQuotaHeroFontSize(offline);
         QuotaPct.FontWeight = offline ? FontWeights.Bold : FontWeights.Normal;
         QuotaLabel.Visibility = offline ? Visibility.Collapsed : Visibility.Visible;
         QuotaSign.Visibility = showingNumber ? Visibility.Visible : Visibility.Collapsed;
@@ -750,10 +1135,12 @@ public partial class MainWindow : Window
         _lastPct = avail;
         if (!_revealing && showingNumber) UpdateQuotaBar();
 
-        // status rows
+        // status rows + tinted pills
         bool online = _snap.State != QuotaState.Unknown;
         WindowDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, online ? "OkBrush" : "ErrBrush");
+        WindowBadge?.SetResourceReference(Border.BackgroundProperty, _conn == null ? "TrackBrush" : online ? "OkBgBrush" : "ErrBgBrush");
         ValWindow.Text = online ? Loc.T("status.online") : Loc.T("status.offline");
+        ValWindow.SetResourceReference(TextBlock.ForegroundProperty, _conn == null ? "TextPrimaryBrush" : online ? "OkBrush" : "ErrBrush");
         ValAccount.Text = _account?.Email ?? Loc.T("status.none");
         ValConvos.Text = _threads.FindAll(t => t.Running).Count.ToString(CultureInfo.InvariantCulture);
         ValQuota.Text = _snap.State switch
@@ -762,23 +1149,37 @@ public partial class MainWindow : Window
             QuotaState.Limited or QuotaState.LimitedNoTime => Loc.T("status.exhausted"),
             _ => Loc.T("status.none"),
         };
+        string quotaBgKey = _snap.State == QuotaState.Ready ? "OkBgBrush"
+            : _snap.State is QuotaState.Limited or QuotaState.LimitedNoTime ? "ErrBgBrush" : "TrackBrush";
+        string quotaFgKey = _snap.State == QuotaState.Ready ? "OkBrush"
+            : _snap.State is QuotaState.Limited or QuotaState.LimitedNoTime ? "ErrBrush" : "TextPrimaryBrush";
+        QuotaBadge?.SetResourceReference(Border.BackgroundProperty, quotaBgKey);
+        ValQuota.SetResourceReference(TextBlock.ForegroundProperty, quotaFgKey);
         ValReset.Text = _snap.ResetAt.HasValue
             ? _snap.ResetAt.Value.ToString("MM月dd日 HH:mm", CultureInfo.InvariantCulture)
             : Loc.T("status.none");
         // 一周额度：secondary 窗余量（与主卡「额度=余量」同语义），正常字体显示（用户口径）
         ValSource.Text = _snap.WeeklyPercent is { } wp ? $"{Math.Round(100 - wp, 1):0}%" : "-- --";
 
-        // unified result slot left of the buttons (用户：结果统一显示在按钮左侧)
+        // unified result slot left of the buttons
         if (_armed)
         {
+            bool waitingQuota = _snap.IsExhausted(_clock())
+                || TaskList.Any(t => !t.Completed && (t.WaitingForContinueAfterLimit || t.WaitingForNextPromptAfterLimit || t.LiveStatus == TaskLiveStatus.WaitingQuota));
             ShowBtnStatus(
-                _mode == RunMode.Auto && _firedThisCycle && !_sending ? Loc.T("cmd.waitingNextCycle") :
-                (_mode == RunMode.Manual ? _manualSendAt : _target) is { } est
-                    ? Loc.T("cmd.running", est.ToString("HH:mm"))
+                waitingQuota && _target is { } est
+                    ? Loc.T("cmd.running", FormatResetEta(est, _clock()))
                     : Loc.T("cmd.runningNoTime"),
-                "ErrBrush");
+                waitingQuota ? "QuotaYellowBrush" : "AccentInkBrush");
         }
     }
+
+    internal static string FormatResetEta(DateTime resetAt, DateTime now) =>
+        resetAt.Date == now.Date
+            ? resetAt.ToString("HH:mm", CultureInfo.InvariantCulture)
+            : (Loc.IsZh()
+                ? resetAt.ToString("MM月dd日 HH:mm", CultureInfo.InvariantCulture)
+                : resetAt.ToString("MMM dd HH:mm", CultureInfo.InvariantCulture));
 
     /// <summary>Detection/run outcome text at the LEFT of the action buttons.</summary>
     void ShowBtnStatus(string text, string? brushKey = null)
@@ -1072,11 +1473,16 @@ public partial class MainWindow : Window
 
     void BtnLink_Click(object sender, RoutedEventArgs e) => BeginConnect();
 
-    /// <summary>Skip the handshake and enter the main page in offline state.</summary>
+    /// <summary>Skip the handshake and enter the main page in offline or connected-without-network state.</summary>
     void SkipLink_Click(object sender, System.Windows.Input.MouseButtonEventArgs e)
     {
         _connectTimer.Stop();
-        EnterMain();
+        bool found = _foundPending;
+        if (!found)
+            try { found = _probeCodexRunning(); } catch { found = false; }
+        _prefetched = null;
+        _prefetchedAccount = null;
+        EnterMainWithMode(found ? ConnectEntryMode.SkipConnectedNoQuota : ConnectEntryMode.SkipOffline);
     }
 
     void BeginConnect()
@@ -1101,44 +1507,73 @@ public partial class MainWindow : Window
                 new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(350)) { EasingFunction = Motion.DecelerateMax });
         }
 
-        _connectDeadline = DateTime.Now.AddSeconds(30);
+        _connectDeadline = DateTime.Now.AddSeconds(12);
         _foundPending = false;
         _prefetched = null;
+        _prefetchedAccount = null;
+        _prefetchedThreads = null;
+        _threadsPrefetched = false;
         _connectTimer.Start();
     }
 
     void ConnectTick(object? sender, EventArgs e)
     {
         _dotTick++;
-        // Probe every 1s from the start — the 5s floor gates ENTRY only, not detection
-        // (用户：5 秒加载期内把额度检测做完，进首页直接见数字). FindWindow is a cheap
-        // sweep; ReadQuota (UIA+RPC) runs off-thread as the prefetch.
-        if (_dotTick % 2 == 0 && !_probing && _prefetched == null)
+        // Probe immediately from tick 1 and enter the main page as soon as connect + detect both succeed (no 5s floor).
+        bool needDetect = _prefetched is not { State: not QuotaState.Unknown } || _prefetchedAccount == null || !_threadsPrefetched;
+        if ((_dotTick == 1 || _dotTick % 2 == 0) && !_probing && needDetect)
         {
             _probing = true;
             _ = System.Threading.Tasks.Task.Run(() =>
             {
-                // 探测链必须永不死锁：found 立刻回传，额度读失败/异常都只丢弃结果
-                bool found = CodexService.IsCodexRunning();
+                bool found = false;
+                try { found = _probeCodexRunning(); } catch { }
                 Dispatcher.BeginInvoke(() =>
                 {
-                    if (found && _connectTimer.IsEnabled) { _foundPending = true; TryEnterFromConnect(); }
+                    if (_connectTimer.IsEnabled) _foundPending = found;
                 });
                 QuotaSnapshot? snap = null;
-                try { if (found) snap = CodexService.ReadQuota(); } catch { }
+                RateLimitsClient.AccountInfo? account = null;
+                List<CodexService.RunningThread>? threads = null;
+                if (found)
+                {
+                    bool needQa = _prefetched is not { State: not QuotaState.Unknown } || _prefetchedAccount == null;
+                    bool needThreads = !_threadsPrefetched;
+                    var qaTask = needQa
+                        ? System.Threading.Tasks.Task.Run(() =>
+                        {
+                            QuotaSnapshot? q = null;
+                            RateLimitsClient.AccountInfo? a = null;
+                            try { q = _probeQuota(); } catch { }
+                            if (q is { State: not QuotaState.Unknown })
+                                try { a = _probeAccount(); } catch { }
+                            return (q, a);
+                        })
+                        : System.Threading.Tasks.Task.FromResult<(QuotaSnapshot?, RateLimitsClient.AccountInfo?)>((_prefetched, _prefetchedAccount));
+                    var tTask = needThreads
+                        ? System.Threading.Tasks.Task.Run(() => { try { return _probeThreads(); } catch { return (List<CodexService.RunningThread>?)null; } })
+                        : System.Threading.Tasks.Task.FromResult<List<CodexService.RunningThread>?>(_prefetchedThreads);
+                    System.Threading.Tasks.Task.WaitAll(qaTask, tTask);
+                    snap = qaTask.Result.Item1;
+                    account = qaTask.Result.Item2;
+                    threads = tTask.Result;
+                }
                 Dispatcher.BeginInvoke(() =>
                 {
                     _probing = false;
-                    if (snap != null && _connectTimer.IsEnabled)
+                    if (_connectTimer.IsEnabled)
                     {
-                        _prefetched = snap;
+                        _foundPending = found;
+                        if (snap != null) _prefetched = snap;
+                        if (account != null) _prefetchedAccount = account;
+                        if (threads != null) { _prefetchedThreads = threads; _threadsPrefetched = true; }
                         TryEnterFromConnect();
                     }
                 });
             });
         }
         TryEnterFromConnect();
-        if (DateTime.Now >= _connectDeadline)
+        if (_connectTimer.IsEnabled && DateTime.Now >= _connectDeadline)
         {
             _connectTimer.Stop();
             StopLoadingDots();
@@ -1148,54 +1583,92 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>Entry gate: Codex found + the 5s floor fully spent. Quota prefetch is
-    /// best-effort — waits up to 8s past the floor, then enters anyway and lets the
-    /// first successful scan play the reveal (never wedge the connect page).</summary>
+    /// <summary>Immediate entry gate once Codex connection + quota/account/threads detection all succeed.</summary>
     void TryEnterFromConnect()
     {
         if (!_foundPending || !_connectTimer.IsEnabled) return;
-        var waited = DateTime.Now - _connectOpenedAt;
-        if (waited < TimeSpan.FromSeconds(5)) return;
-        if (_prefetched == null && waited < TimeSpan.FromSeconds(13)) return;
+        if (_prefetched is not { State: not QuotaState.Unknown } || _prefetchedAccount == null || !_threadsPrefetched)
+            return;
         _connectTimer.Stop();
-        EnterMain();
+        EnterMainWithMode(ConnectEntryMode.AutoSuccess);
     }
 
-    void EnterMain()
+    void EnterMain() => EnterMainWithMode(
+        _prefetched is { State: not QuotaState.Unknown } ? ConnectEntryMode.AutoSuccess
+        : _conn == ConnState.NoNetwork ? ConnectEntryMode.SkipConnectedNoQuota
+        : ConnectEntryMode.SkipOffline);
+
+    void EnterMainWithMode(ConnectEntryMode entryMode, bool emitLog = true)
     {
         FinishStartupTransition(preserveContent: true);
         _materialMainEntered = true;
+        if (_prefetchedThreads is { } prefetchedThreads)
+        {
+            _prefetchedThreads = null;
+            _threadsPrefetched = false;
+            _threads = prefetchedThreads;
+            RefreshTargetThread();
+        }
         UpdateMaterialCoverage();
         LayoutRoot.UpdateLayout(); // Glass startup hides the dashboard until now; quota animation needs its measured width.
         StopLoadingDots();
-        // 连接页预检到的额度直接落座：进首页即见数字（不再闪「未连接」），额度揭示
-        // （数字滚动+进度条从右收回）与上滑出场同时起跑。跳过入场则先渲染「未连接」，
-        // 后续检测成功时照常播揭示（用户口径）
-        if (_prefetched is { } snap)
+
+        bool showToastOnEnter = false;
+        if (entryMode == ConnectEntryMode.AutoSuccess && _prefetched is { } snap)
         {
             _prefetched = null;
             _snap = snap;
-            _lastDetectAt = snap.ObservedAt != default ? snap.ObservedAt : DateTime.Now;
-            // 上滑加速离场（560ms）末段才露出英雄区——揭示延迟 500ms 与之对齐，
-            // 数字滚动+进度条收回随页面揭开同框可见（用户：三动画同播）
+            _account = _prefetchedAccount;
+            _prefetchedAccount = null;
+            _lastDetectAt = snap.ObservedAt != default ? snap.ObservedAt : _clock();
+            _conn = ConnState.Online;
+            _isDisconnected = false;
+            _disconnectToastShownForOutage = false;
+            _lastLoggedConn = ConnState.Online;
+            _lastLoggedAvailPct = Math.Round(AvailablePercentOf(snap));
             _entryRevealPending = true;
             _revealDelayMs = 500;
-            _ = System.Threading.Tasks.Task.Run(CodexService.AllThreads).ContinueWith(t =>
-                Dispatcher.BeginInvoke(() =>
-                {
-                    _threads = t.Result;
-                    RefreshTargetThread();
-                    Render();
-                }));
+            if (emitLog)
+                WriteLogBadges(new[] { LogCategory.Connect, LogCategory.Detect }, new[] { false, false }, Loc.T("log.startup.ok"));
         }
+        else if (entryMode == ConnectEntryMode.SkipConnectedNoQuota)
+        {
+            _prefetched = null;
+            _prefetchedAccount = null;
+            _snap = QuotaSnapshot.Unknown(Loc.T("status.offline"));
+            _account = null;
+            _lastDetectAt = _clock();
+            _conn = ConnState.NoNetwork;
+            _isDisconnected = false;
+            _lastLoggedConn = ConnState.NoNetwork;
+            _lastLoggedAvailPct = null;
+            if (emitLog)
+                WriteLogBadges(new[] { LogCategory.Connect, LogCategory.Detect }, new[] { false, true }, Loc.T("log.startup.skipNoNet"));
+        }
+        else
+        {
+            _prefetched = null;
+            _prefetchedAccount = null;
+            _snap = QuotaSnapshot.Unknown(Loc.T("status.offline"));
+            _account = null;
+            _lastDetectAt = _clock();
+            _conn = ConnState.Offline;
+            _isDisconnected = true;
+            _lastLoggedConn = ConnState.Offline;
+            _lastLoggedAvailPct = null;
+            if (emitLog)
+                WriteLogBadges(new[] { LogCategory.Connect, LogCategory.Detect }, new[] { true, true }, Loc.T("log.startup.skipOffline"));
+            showToastOnEnter = true;
+        }
+
         Render();
-        // 用户口径：连接页整体上滑出窗（先慢后快加速离场），首页本来就压
-        // 在下方（低 Z 序）随遮挡让出直接露出——跳过/自动连接两条路都走这里
-        ConnectPage.BeginAnimation(OpacityProperty, null); // 短路没走完的淡入
+        RefreshPinnedTaskBar();
+
+        ConnectPage.BeginAnimation(OpacityProperty, null);
         ConnectPage.Opacity = 1;
         if (ThemeManager.TransparencyEnabled)
             ConnectPage.BeginAnimation(OpacityProperty, new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(300)) { EasingFunction = Motion.SoftOut });
-        var up = new Duration(TimeSpan.FromMilliseconds(560));
+        var up = new Duration(TimeSpan.FromMilliseconds(520));
         var t = new TranslateTransform();
         ConnectPage.RenderTransform = t;
         var slide = new DoubleAnimation(0, -ActualHeight, up) { EasingFunction = Motion.AccelerateOff };
@@ -1204,31 +1677,18 @@ public partial class MainWindow : Window
         {
             ConnectPage.Visibility = Visibility.Collapsed;
             ConnectPage.RenderTransform = new TranslateTransform(); // 复位供下次进入
+            if (showToastOnEnter && _isDisconnected) ShowDisconnectToast();
         };
         t.BeginAnimation(TranslateTransform.YProperty, slide);
-        _ = StartupScanAsync();
-    }
-
-    async System.Threading.Tasks.Task StartupScanAsync()
-    {
-        // connectivity probe: milliseconds, paints the real answer before the slow chain
-        bool alive = CodexService.IsCodexRunning();
-        WindowDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, alive ? "OkBrush" : "ErrBrush");
-        ValWindow.Text = Loc.T(alive ? "status.online" : "status.offline");
-
-        await ScanAsync();
-        AddLogEntry(Loc.T("log.enter"), Array.Empty<string>());
+        if (!SystemParameters.ClientAreaAnimation && showToastOnEnter && _isDisconnected) ShowDisconnectToast();
         UpdateScanInterval();
     }
 
     async void BtnRecheck_Click(object sender, RoutedEventArgs e)
     {
-        // 用户：检测=连接并检测，一次就好——不轮询不连环，结果落在按钮左侧
         if (_scanning) return;
         _scanning = true;
-        AddLogEntry(Loc.T("log.recheck"), Array.Empty<string>());
 
-        // busy feedback: the key dims and breathes until the scan lands
         BtnRecheck.IsEnabled = false;
         BtnRecheck.Content = Loc.T("cmd.checking");
         var pulse = new DoubleAnimation(1, 0.55, new Duration(TimeSpan.FromMilliseconds(320)))
@@ -1238,7 +1698,7 @@ public partial class MainWindow : Window
         };
         BtnRecheck.BeginAnimation(OpacityProperty, pulse);
 
-        await ScanAsync();
+        await ScanAsyncCore(manual: true);
 
         BtnRecheck.BeginAnimation(OpacityProperty, null);
         BtnRecheck.Opacity = 1;
@@ -1246,7 +1706,6 @@ public partial class MainWindow : Window
         BtnRecheck.IsEnabled = true;
         _scanning = false;
 
-        // 三态反馈（用户口径）：③没连上=请启动Codex后重新尝试；②连上没网=无法获取额度请检查网络；①正常=已连接额度已更新
         ShowBtnStatus(_conn switch
         {
             ConnState.Online => Loc.T("cmd.detectOk"),
@@ -1265,39 +1724,33 @@ public partial class MainWindow : Window
     void SwitchView(ViewMode view)
     {
         if (_view == view) return;
-        bool runModeSwitch = (_view is ViewMode.Auto or ViewMode.Manual) && (view is ViewMode.Auto or ViewMode.Manual);
-        bool crossGroup = (_view is ViewMode.Auto or ViewMode.Manual) != (view is ViewMode.Auto or ViewMode.Manual);
+        bool crossGroup = (_view == ViewMode.Auto) != (view == ViewMode.Auto);
         _view = view;
         int revision = ++_viewRevision;
-        if (view is ViewMode.Auto or ViewMode.Manual)
-        {
-            var mode = view == ViewMode.Auto ? RunMode.Auto : RunMode.Manual;
-            if (_mode != mode)
-            {
-                if (_armed) Disarm(Loc.T("log.stopped"));
-                _mode = mode;
-            }
-        }
         if (view == ViewMode.Settings) LoadSettingsSelection();
         UpdateNavigation(animate: true, durationMs: crossGroup ? 460 : 380);
         ConvoPick.IsDropDownOpen = false;
-        if (runModeSwitch && RunPage.Visibility == Visibility.Visible && ContentHost.IsHitTestVisible)
-        {
-            UpdateRunModeControls(animate: true);
-            return;
-        }
         if (ContentHost.IsKeyboardFocusWithin) System.Windows.Input.Keyboard.ClearFocus();
         ContentHost.IsHitTestVisible = false;
 
         void Reveal()
         {
             if (revision != _viewRevision) return;
-            RunPage.Visibility = view is ViewMode.Auto or ViewMode.Manual ? Visibility.Visible : Visibility.Collapsed;
+            RunPage.Visibility = view == ViewMode.Auto ? Visibility.Visible : Visibility.Collapsed;
             SettingsPage.Visibility = view == ViewMode.Settings ? Visibility.Visible : Visibility.Collapsed;
             LogPage.Visibility = view == ViewMode.Log ? Visibility.Visible : Visibility.Collapsed;
-            if (RunPage.Visibility == Visibility.Visible)
-                UpdateRunModeControls(animate: false);
-            if (view == ViewMode.Log) LogScroll.ScrollToEnd();
+            if (view == ViewMode.Log)
+            {
+                RefreshPinnedTaskBar();
+                MoveLogFilterPill(animate: false);
+                LogScroll.ScrollToEnd();
+                Dispatcher.BeginInvoke(new Action(() => MoveLogFilterPill(animate: false)), DispatcherPriority.Loaded);
+            }
+            else if (view == ViewMode.Settings)
+            {
+                UpdateSettingsCardClips();
+                Dispatcher.BeginInvoke(new Action(UpdateSettingsCardClips), DispatcherPriority.Loaded);
+            }
             ContentHost.BeginAnimation(OpacityProperty, null);
             ContentHost.Opacity = 1;
             ContentHost.IsHitTestVisible = true;
@@ -1316,37 +1769,6 @@ public partial class MainWindow : Window
             { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn } };
         fadeOut.Completed += (_, _) => Reveal();
         ContentHost.BeginAnimation(OpacityProperty, fadeOut);
-    }
-
-    void UpdateRunModeControls(bool animate)
-    {
-        int revision = ++_runModeRevision;
-        animate &= SystemParameters.ClientAreaAnimation;
-        if (_mode == RunMode.Manual) FillDefaultSendTime();
-        Fade(SendTimePanel, _mode == RunMode.Manual);
-        Fade(LoopPanel, _mode == RunMode.Auto);
-
-        void Fade(FrameworkElement element, bool visible)
-        {
-            double from = element.Visibility == Visibility.Visible ? element.Opacity : 0;
-            element.BeginAnimation(OpacityProperty, null);
-            element.IsHitTestVisible = visible;
-            if (!visible && element.IsKeyboardFocusWithin) System.Windows.Input.Keyboard.ClearFocus();
-            void Finish()
-            {
-                if (revision != _runModeRevision) return;
-                element.BeginAnimation(OpacityProperty, null);
-                element.Opacity = 1;
-                element.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-            }
-            if (!animate || (!visible && from == 0)) { Finish(); return; }
-            element.Opacity = from;
-            element.Visibility = Visibility.Visible;
-            var fade = new DoubleAnimation(from, visible ? 1 : 0, TimeSpan.FromMilliseconds(visible ? 220 : 140))
-                { EasingFunction = visible ? Motion.SoftOut : new CubicEase { EasingMode = EasingMode.EaseIn } };
-            fade.Completed += (_, _) => Finish();
-            element.BeginAnimation(OpacityProperty, fade);
-        }
     }
 
     void UpdateNavigation(bool animate, int durationMs = 380)
@@ -1465,89 +1887,45 @@ public partial class MainWindow : Window
         }
     }
 
-    void FillDefaultSendTime()
-    {
-        if (_sendTimeTouched) return;
-        _manualSendAt = _snap.ResetAt ?? DateTime.Now.AddHours(5);
-        BoxSendTime.Text = FormatSendTime(_manualSendAt.Value);
-    }
-
-    static string FormatSendTime(DateTime t) =>
-        t.Date == DateTime.Today ? t.ToString("HH:mm") : t.ToString("M月d日 HH:mm", CultureInfo.InvariantCulture);
-
-    void SpnUp_Click(object sender, RoutedEventArgs e) => NudgeSendTime(TimeSpan.FromMinutes(5));
-    void SpnDown_Click(object sender, RoutedEventArgs e) => NudgeSendTime(TimeSpan.FromMinutes(-5));
-
-    void NudgeSendTime(TimeSpan delta)
-    {
-        var t = TryParseSendTime() ?? (_manualSendAt ?? DateTime.Now);
-        _manualSendAt = t + delta;
-        _sendTimeTouched = true;
-        BoxSendTime.Text = FormatSendTime(_manualSendAt.Value);
-        Render();
-    }
-
-    void BoxSendTime_TextChanged(object sender, TextChangedEventArgs e)
-    {
-        if (_loading) return;
-        if (TryParseSendTime() is { } t)
-        {
-            _manualSendAt = t;
-            _sendTimeTouched = true;
-            Render();
-        }
-    }
-
-    static readonly Regex ManualRe = new(@"^(?:(\d{1,2})月(\d{1,2})日\s*)?(\d{1,2})[:：](\d{2})$", RegexOptions.Compiled);
-
-    DateTime? TryParseSendTime()
-    {
-        var s = BoxSendTime.Text.Trim();
-        if (s.Length == 0) return null;
-        var m = ManualRe.Match(s);
-        if (!m.Success) return null;
-        int hh = int.Parse(m.Groups[3].Value), mm = int.Parse(m.Groups[4].Value);
-        if (hh > 23 || mm > 59) return null;
-        DateTime day = DateTime.Today;
-        if (m.Groups[1].Success)
-        {
-            try { day = new DateTime(DateTime.Today.Year, int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value)); }
-            catch { return null; }
-        }
-        var result = day.AddHours(hh).AddMinutes(mm);
-        if (!m.Groups[1].Success && result < DateTime.Now.AddMinutes(-1)) result = result.AddDays(1);
-        return result;
-    }
-
     // ---------- attachments ----------
     void BtnAttach_Click(object sender, RoutedEventArgs e)
     {
+        if (!ActiveTask.MultiPromptEnabled) return;
         var dlg = new Microsoft.Win32.OpenFileDialog
         {
             Multiselect = true,
             Title = Loc.T("cmd.addAttachment"),
         };
         if (dlg.ShowDialog() != true) return;
+        var item = ActivePromptItem;
+        _attachments = item.Attachments;
+        bool added = false;
         foreach (var f in dlg.FileNames)
         {
-            if (_attachments.Contains(f)) continue;
-            _attachments.Add(f);
-            AttachList.Children.Add(BuildChip(f));
+            if (item.Attachments.Contains(f)) continue;
+            item.Attachments.Add(f);
+            AttachList.Children.Add(BuildChip(f, animateEnter: true));
+            added = true;
         }
+        if (added) Dispatcher.BeginInvoke(new Action(UpdatePromptBoxHeight), DispatcherPriority.Loaded);
+        if (added && item.State == PromptItemState.Completed)
+        {
+            item.State = PromptItemState.Pending;
+            RebuildPromptSteps(animatePill: false);
+        }
+        SaveTasks();
     }
 
     /// <summary>Remove chips only — BtnAttach lives inside AttachList and must survive.</summary>
     void ClearAttachments()
     {
-        _attachments.Clear();
-        for (int i = AttachList.Children.Count - 1; i >= 0; i--)
-            if (AttachList.Children[i] != BtnAttach) AttachList.Children.RemoveAt(i);
+        if (ActiveTask.MultiPromptEnabled) ActivePromptItem.Attachments.Clear();
+        ClearAttachChipsUiOnly();
     }
 
-    UIElement BuildChip(string path)
+    UIElement BuildChip(string path, bool animateEnter = false)
     {
         string name = System.IO.Path.GetFileName(path);
-        // NeuChip 样式（资源实存）+ Border 承载——曾引用不存在的 "NeuPill" 直接炸穿进程
         var chip = new Border
         {
             Style = (Style)FindResource("NeuChip"),
@@ -1571,7 +1949,7 @@ public partial class MainWindow : Window
         panel.Children.Add(nameText);
         var closeText = new TextBlock
         {
-            Text = "",   // close glyph
+            Text = "",
             FontFamily = new FontFamily("Segoe Fluent Icons, Segoe UI"),
             FontSize = 10,
             VerticalAlignment = VerticalAlignment.Center,
@@ -1580,10 +1958,67 @@ public partial class MainWindow : Window
         closeText.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondaryBrush");
         panel.Children.Add(closeText);
         chip.Child = panel;
+
+        chip.RenderTransformOrigin = new Point(0.5, 0.5);
+        if (animateEnter && IsLoaded && SystemParameters.ClientAreaAnimation)
+        {
+            var scaleIn = new ScaleTransform(0.92, 0.92);
+            chip.RenderTransform = scaleIn;
+            chip.Opacity = 0;
+            var scaleDur = TimeSpan.FromMilliseconds(260);
+            var opAnim = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(220)) { EasingFunction = Motion.SoftOut };
+            var sxAnim = new DoubleAnimation(0.92, 1, scaleDur) { EasingFunction = Motion.QuartOut };
+            var syAnim = new DoubleAnimation(0.92, 1, scaleDur) { EasingFunction = Motion.QuartOut };
+            Timeline.SetDesiredFrameRate(opAnim, 240);
+            Timeline.SetDesiredFrameRate(sxAnim, 240);
+            Timeline.SetDesiredFrameRate(syAnim, 240);
+            scaleIn.BeginAnimation(ScaleTransform.ScaleXProperty, sxAnim);
+            scaleIn.BeginAnimation(ScaleTransform.ScaleYProperty, syAnim);
+            chip.BeginAnimation(OpacityProperty, opAnim);
+        }
+
         chip.MouseLeftButtonDown += (_, _) =>
         {
-            _attachments.Remove(path);
-            AttachList.Children.Remove(chip);
+            if (_armed || Equals(chip.Tag, "removing")) return;
+            chip.Tag = "removing";
+            var item = ActivePromptItem;
+            item.Attachments.Remove(path);
+            if (item.State == PromptItemState.Completed)
+            {
+                item.State = PromptItemState.Pending;
+                RebuildPromptSteps(animatePill: false);
+            }
+            SaveTasks();
+
+            if (IsLoaded && SystemParameters.ClientAreaAnimation)
+            {
+                if (chip.RenderTransform is not ScaleTransform st || st.IsFrozen)
+                {
+                    st = new ScaleTransform(1, 1);
+                    chip.RenderTransform = st;
+                }
+                double curOp = chip.Opacity;
+                var exitDur = TimeSpan.FromMilliseconds(180);
+                var shrink = new DoubleAnimation(st.ScaleX, 0.92, exitDur) { EasingFunction = Motion.GentleExit };
+                var syOut = new DoubleAnimation(st.ScaleY, 0.92, exitDur) { EasingFunction = Motion.GentleExit };
+                var opOut = new DoubleAnimation(curOp, 0, exitDur) { EasingFunction = Motion.GentleExit };
+                Timeline.SetDesiredFrameRate(shrink, 240);
+                Timeline.SetDesiredFrameRate(syOut, 240);
+                Timeline.SetDesiredFrameRate(opOut, 240);
+                shrink.Completed += (_, _) =>
+                {
+                    AttachList.Children.Remove(chip);
+                    Dispatcher.BeginInvoke(new Action(UpdatePromptBoxHeight), DispatcherPriority.Loaded);
+                };
+                st.BeginAnimation(ScaleTransform.ScaleXProperty, shrink);
+                st.BeginAnimation(ScaleTransform.ScaleYProperty, syOut);
+                chip.BeginAnimation(OpacityProperty, opOut);
+            }
+            else
+            {
+                AttachList.Children.Remove(chip);
+                Dispatcher.BeginInvoke(new Action(UpdatePromptBoxHeight), DispatcherPriority.Loaded);
+            }
         };
         return chip;
     }
@@ -1591,25 +2026,28 @@ public partial class MainWindow : Window
     // ---------- arm / disarm ----------
     void BtnRun_Click(object sender, RoutedEventArgs e)
     {
-        if (_armed) { Disarm(Loc.T("log.stopped")); return; }
+        if (_armed) { Disarm(Loc.T("log.shutdown.manual")); return; }
         if (!CommandIsComplete) return;
-        // 三态口径：③没连上→提示先连接；②连上没网→警示弹窗，确定=照跑、取消=不跑；①正常→直接运行
-        if (!CodexService.IsCodexRunning())
+        bool running = false;
+        try { running = _probeCodexRunning(); } catch { }
+        if (!running)
         {
             ShowHint(Loc.T("cmd.needConnect"), confirm: null);
             return;
         }
         if (_conn == ConnState.NoNetwork)
         {
-            ShowHint(Loc.T("cmd.noNetWarn"), confirm: Arm);
+            ShowHint(Loc.T("cmd.noNetWarn"), confirm: StartWithIdleCheck);
             return;
         }
-        Arm();
+        StartWithIdleCheck();
     }
 
-    void ShowHint(string body, Action? confirm)
+    void ShowHint(string body, Action? confirm, string? title = null, Action? cancel = null)
     {
         _hintConfirm = confirm;
+        _hintCancel = cancel;
+        HintTitle.Text = title ?? Loc.T("dialog.hintTitle");
         HintBody.Text = body;
         HintCancel.Visibility = confirm == null ? Visibility.Collapsed : Visibility.Visible;
         HintDialog.Visibility = Visibility.Visible;
@@ -1619,10 +2057,12 @@ public partial class MainWindow : Window
         if (SystemParameters.ClientAreaAnimation) Motion.SlideFadeIn(HintDialog, Motion.Normal, 8);
     }
 
-    Action? _hintConfirm;   // 确定按钮的待执行动作（如「无网仍要运行」），null=纯提示
+    Action? _hintConfirm;
+    Action? _hintCancel;
     void HintOk_Click(object sender, RoutedEventArgs e)
     {
         HintDialog.Visibility = Visibility.Collapsed;
+        _hintCancel = null;
         var a = _hintConfirm; _hintConfirm = null;
         a?.Invoke();
     }
@@ -1631,47 +2071,11 @@ public partial class MainWindow : Window
     {
         HintDialog.Visibility = Visibility.Collapsed;
         _hintConfirm = null;
+        var c = _hintCancel; _hintCancel = null;
+        c?.Invoke();
     }
 
-    void Arm()
-    {
-        if (!CommandIsComplete) return;
-        if (_mode == RunMode.Manual)
-        {
-            _manualSendAt = TryParseSendTime() ?? _snap.ResetAt ?? DateTime.Now.AddHours(5);
-            BoxSendTime.Text = FormatSendTime(_manualSendAt.Value);
-        }
-
-        _runRevision++;
-        _armed = true;
-        _firedThisCycle = false;
-        _sendAttempts = 0;
-        _blockedAttempts = 0;
-        _retryAfter = DateTime.MinValue;
-        _target = null;
-        _exhaustedAt = null;
-        _sawExhausted = _mode == RunMode.Auto && _snap.IsExhausted(DateTime.Now);
-        if (_sawExhausted)
-        {
-            _exhaustedAt = DateTime.Now;
-            _target = _snap.ResetAt ?? _exhaustedAt?.AddHours(5);
-        }
-
-        Native.SetThreadExecutionState(Native.ES_CONTINUOUS | Native.ES_SYSTEM_REQUIRED);
-
-        BtnRun.Content = Loc.T("cmd.stop");
-        SetRunFace(danger: true);
-        SetCommandLocked(true);    // 运行态锁定续跑指令区（用户 10-31）
-        UpdateScanInterval();
-        UpdateManualTimer();
-        Render();
-
-        // log line per spec: "运行 Codex-Continue，将在 XX:XX 时向 对话名 发送续跑指令。"
-        string timeStr = (_mode == RunMode.Manual ? _manualSendAt : _target)?.ToString("HH:mm")
-            ?? Loc.T("cmd.onRecover"); // auto mode without a known reset moment
-        AddLogEntry(Loc.T("log.armed", timeStr, DisplayName()), new[] { timeStr, DisplayName() });
-        // Run itself does not scan; the selected running frequency schedules the next detection.
-    }
+    void Arm() => ArmCore(sendIdleFirstPrompts: false);
 
     void Disarm(string why)
     {
@@ -1679,30 +2083,40 @@ public partial class MainWindow : Window
         _armed = false;
         _sending = false;
         _firedThisCycle = false;
-        _manualTimer.Stop();
+        _taskMonitorTimer.Stop();
         Native.SetThreadExecutionState(Native.ES_CONTINUOUS);
         BtnRun.Content = Loc.T("cmd.run");
         SetRunFace(danger: false);
         SetCommandLocked(false);
         UpdateScanInterval();
-        BtnStatus.Text = "";       // 停止即清按钮左侧（用户：停了还显示预计发送时间=残留脏文案）
+        BtnStatus.Text = "";
         BtnStatus.Visibility = Visibility.Collapsed;
         Render();
-        AddLogEntry(why, Array.Empty<string>());
+        RefreshPinnedTaskBar();
+        if (!string.IsNullOrEmpty(why))
+        {
+            bool isErr = why != Loc.T("log.shutdown.allDone") && why != Loc.T("log.shutdown.manual");
+            WriteLogStatus(LogCategory.Shutdown, isErr, why);
+        }
     }
 
     string DisplayName() => _targetThreadName.Length > 0 ? _targetThreadName : Loc.T("status.none");
 
-    /// <summary>运行态锁定续跑指令区：提示词/附件/发送时间/对话/循环选项灰显禁改，
-    /// 要改=停止→改→再运行。</summary>
+    /// <summary>Lock editing controls while running, keeping slot and prompt tabs clickable for live progress inspection.</summary>
     void SetCommandLocked(bool locked)
     {
-        foreach (var el in new FrameworkElement[] { BoxPrompt, AttachList, ConvoRow, SendTimeContent, LoopSend })
+        foreach (var el in new FrameworkElement[]
+        {
+            ConvoRow, QuotaContinueTile, MultiPromptTile,
+            BoxPrompt, AttachList, BtnMoveStepLeft, BtnMoveStepRight, BtnResetProgress
+        })
         {
             el.IsEnabled = !locked;
             el.BeginAnimation(OpacityProperty,
-                new DoubleAnimation(locked ? 0.5 : 1, Motion.Normal) { EasingFunction = Motion.DecelerateMax });
+                new DoubleAnimation(locked ? 0.55 : 1, Motion.Normal) { EasingFunction = Motion.DecelerateMax });
         }
+        RebuildTaskTabs(animatePill: false);
+        if (ActiveTask.MultiPromptEnabled) RebuildPromptSteps(animatePill: false);
         UpdateCommandState();
     }
 
@@ -1718,135 +2132,16 @@ public partial class MainWindow : Window
     void UpdateScanInterval()
     {
         _scanTimer.Stop();
+        if (_isDisconnected)
+        {
+            _reconnectTimer.Interval = _settings.GetReconnectInterval();
+            if (!_forceClose && _scanTask is not { IsCompleted: false } && !_reconnecting)
+                _reconnectTimer.Start();
+            return;
+        }
+        _reconnectTimer.Stop();
         _scanTimer.Interval = _settings.GetScanInterval(_armed);
         if (_scanTask is not { IsCompleted: false }) _scanTimer.Start();
-    }
-
-    void UpdateManualTimer()
-    {
-        _manualTimer.Stop();
-        if (!_armed || _mode != RunMode.Manual || _sending || _firedThisCycle || _manualSendAt is not { } at) return;
-        DateTime due = at > _retryAfter ? at : _retryAfter;
-        // Detection frequency must not postpone a manual send deadline.
-        double ms = Math.Clamp((due - DateTime.Now).TotalMilliseconds, 1, int.MaxValue);
-        _manualTimer.Interval = TimeSpan.FromMilliseconds(ms);
-        _manualTimer.Start();
-    }
-
-    async void ManualTimer_Tick(object? sender, EventArgs e)
-    {
-        _manualTimer.Stop();
-        if (!_armed || _mode != RunMode.Manual || _sending || _firedThisCycle) return;
-        if (_manualSendAt is not { } at || DateTime.Now < at || DateTime.Now < _retryAfter)
-        {
-            UpdateManualTimer();
-            return;
-        }
-        AddLogEntry(Loc.T("log.send", _targetThreadName), new[] { _targetThreadName });
-        await FireAsync();
-    }
-
-    void LoopSend_Changed(object sender, RoutedEventArgs e)
-    {
-        var option = (CheckBox)sender;
-        option.ApplyTemplate();
-        if (option.Template.FindName("LoopFace", option) is not Border face) return;
-        double opacity = option.IsChecked == true ? 1 : 0;
-        if (!option.IsLoaded || !SystemParameters.ClientAreaAnimation)
-        {
-            face.BeginAnimation(OpacityProperty, null);
-            face.Opacity = opacity;
-            return;
-        }
-        face.BeginAnimation(OpacityProperty, new DoubleAnimation(opacity, TimeSpan.FromMilliseconds(opacity == 1 ? 160 : 120))
-            { EasingFunction = Motion.SettleOut });
-    }
-
-    // ---------- send and complete the selected run policy ----------
-    async System.Threading.Tasks.Task FireAsync()
-    {
-        if (!_armed || _sending || _firedThisCycle) return;
-        int revision = _runRevision;
-        _sending = true;
-        _firedThisCycle = true;
-        Render();
-
-        string prompt = BoxPrompt.Text.Trim();
-        string msg = CodexService.ComposeMessage(prompt, _attachments);
-        if (msg.Length == 0) msg = "/Continue";
-
-        // Fall back only when queue submission is known to have failed.
-        CodexService.SendResult result;
-        try
-        {
-            result = await _sendQueued(msg, _targetThreadId);
-            if (!_armed || revision != _runRevision) return;
-            if (result.Outcome == CodexService.SendOutcome.Failed)
-                result = await _sendFallback(msg);
-        }
-
-        catch (Exception e)
-        {
-            // Codex can close or recreate its UIA tree while a send is in flight.
-            result = new CodexService.SendResult(CodexService.SendOutcome.Unknown, e.Message);
-        }
-
-        if (!_armed || revision != _runRevision) return;
-        switch (result.Outcome)
-        {
-            case CodexService.SendOutcome.Sent:
-                _sending = false;
-                if (_mode == RunMode.Auto && LoopSend.IsChecked == true)
-                {
-                    _sendAttempts = 0;
-                    _blockedAttempts = 0;
-                    _retryAfter = DateTime.MinValue;
-                    _sawExhausted = _snap.IsExhausted(DateTime.Now);
-                    _target = _sawExhausted ? _snap.ResetAt : null;
-                    _exhaustedAt = null;
-                    AddLogEntry(Loc.T("log.loopDone"), Array.Empty<string>());
-                    Render();
-                    return;
-                }
-                AddLogEntry(Loc.T("log.done"), Array.Empty<string>());
-                // one-shot: stop running, clear prompt + attachments
-                BoxPrompt.Text = "";
-                ClearAttachments();
-                Disarm("");
-                return;
-
-            case CodexService.SendOutcome.Unknown:
-                Disarm(Loc.T("log.unconfirmed", result.Log));
-                return;
-
-            case CodexService.SendOutcome.BlockedByLimit:
-                _blockedAttempts++;
-                if (_blockedAttempts >= 30)
-                {
-                    _sending = false;
-                    Disarm(Loc.T("log.failed", result.Log));
-                    return;
-                }
-                _sending = false;
-                _firedThisCycle = false;
-                _retryAfter = DateTime.Now.AddMinutes(2);
-                UpdateManualTimer();
-                return;
-
-            default:
-                _sendAttempts++;
-                if (_sendAttempts >= 5)
-                {
-                    _sending = false;
-                    Disarm(Loc.T("log.failed", result.Log));
-                    return;
-                }
-                _sending = false;
-                _firedThisCycle = false;
-                if (_mode == RunMode.Manual) _retryAfter = DateTime.Now + _settings.GetScanInterval(true);
-                UpdateManualTimer();
-                return;
-        }
     }
 
     // ---------- settings mode ----------
@@ -1865,6 +2160,8 @@ public partial class MainWindow : Window
             case Loc.Lang.En: LangEn.IsChecked = true; break;
             default: LangSystem.IsChecked = true; break;
         }
+        foreach (RadioButton option in ReconnectFrequencyOptions.Children)
+            option.IsChecked = (string)option.Tag == _settings.ReconnectScanSeconds.ToString(CultureInfo.InvariantCulture);
         foreach (RadioButton option in IdleFrequencyOptions.Children)
             option.IsChecked = (string)option.Tag == _settings.IdleScanSeconds.ToString(CultureInfo.InvariantCulture);
         foreach (RadioButton option in RunningFrequencyOptions.Children)
@@ -1873,14 +2170,69 @@ public partial class MainWindow : Window
             option.IsChecked = (string)option.Tag == _settings.Accent;
         TransparencyOn.IsChecked = _settings.Transparency;
         TransparencyOff.IsChecked = !_settings.Transparency;
+        LogModePersistent.IsChecked = string.Equals(_settings.LogMode, "persistent", StringComparison.OrdinalIgnoreCase);
+        LogModeSession.IsChecked = !LogModePersistent.IsChecked;
+        UpdateReconnectHint();
+        UpdateLogModeHint();
+        ReconnectApplied.BeginAnimation(OpacityProperty, null);
+        ReconnectApplied.Opacity = 0;
         FrequencyApplied.BeginAnimation(OpacityProperty, null);
         FrequencyApplied.Opacity = 0;
         _loading = false;
     }
 
+    static string FormatFrequencyText(int seconds) => seconds < 60
+        ? Loc.T("settings.seconds", seconds)
+        : Loc.T("settings.minutes", seconds / 60);
+
+    void UpdateReconnectHint()
+    {
+        if (ReconnectFrequencyHint != null)
+            ReconnectFrequencyHint.Text = Loc.T("settings.reconnectHint", FormatFrequencyText(_settings.ReconnectScanSeconds));
+    }
+
+    void UpdateLogModeHint()
+    {
+        if (LogModeHint != null)
+            LogModeHint.Text = Loc.T(IsPersistentLogMode ? "settings.logModeHintPersistent" : "settings.logModeHintSession");
+    }
+
+    void ReconnectFrequency_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_loading || !IsUiLoaded || sender is not RadioButton option) return;
+        int seconds = int.Parse((string)option.Tag, CultureInfo.InvariantCulture);
+        _settings.ReconnectScanSeconds = seconds;
+        _settings.Save();
+        UpdateReconnectHint();
+        UpdateDisconnectToastCopy();
+        if (_isDisconnected) UpdateScanInterval();
+        PulseAppliedBadge(ReconnectApplied);
+    }
+
+    void LogMode_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_loading || !IsUiLoaded || sender is not RadioButton option) return;
+        _settings.LogMode = (string)option.Tag;
+        _settings.Save();
+        UpdateLogModeHint();
+        if (IsPersistentLogMode) SavePersistedLogs();
+        RebuildLogRowsFromEntries();
+    }
+
+    static void PulseAppliedBadge(UIElement badge)
+    {
+        var feedback = new DoubleAnimationUsingKeyFrames();
+        feedback.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
+        feedback.KeyFrames.Add(new SplineDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(150)),
+            new KeySpline(0.215, 0.61, 0.355, 1)));
+        feedback.KeyFrames.Add(new LinearDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(1400))));
+        feedback.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(1700))));
+        badge.BeginAnimation(OpacityProperty, feedback);
+    }
+
     void Theme_Checked(object sender, RoutedEventArgs e)
     {
-        if (_loading || !IsLoaded) return;
+        if (_loading || !IsUiLoaded) return;
         _settings.Theme = ThemeLight.IsChecked == true ? "light"
             : ThemeDark.IsChecked == true ? "dark" : "system";
         _settings.Save();
@@ -1889,7 +2241,7 @@ public partial class MainWindow : Window
 
     void Accent_Checked(object sender, RoutedEventArgs e)
     {
-        if (_loading || !IsLoaded || sender is not RadioButton option) return;
+        if (_loading || !IsUiLoaded || sender is not RadioButton option) return;
         _settings.Accent = (string)option.Tag;
         _settings.Save();
         ThemeManager.SetAccent(_settings.Accent, Application.Current);
@@ -1897,7 +2249,7 @@ public partial class MainWindow : Window
 
     void Lang_Checked(object sender, RoutedEventArgs e)
     {
-        if (_loading || !IsLoaded) return;
+        if (_loading || !IsUiLoaded) return;
         _settings.Language = LangZh.IsChecked == true ? "zh"
             : LangEn.IsChecked == true ? "en" : "system";
         _settings.Save();
@@ -1911,7 +2263,7 @@ public partial class MainWindow : Window
 
     void DetectionFrequency_Checked(object sender, RoutedEventArgs e)
     {
-        if (_loading || !IsLoaded || sender is not RadioButton option) return;
+        if (_loading || !IsUiLoaded || sender is not RadioButton option) return;
         int seconds = int.Parse((string)option.Tag, CultureInfo.InvariantCulture);
         bool idle = option.GroupName == "IdleFrequency";
         if (idle) _settings.IdleScanSeconds = seconds;
@@ -1919,12 +2271,6 @@ public partial class MainWindow : Window
         _settings.Save();
         if (idle != _armed) UpdateScanInterval();
         UpdateDetectionHint();
-        var feedback = new DoubleAnimationUsingKeyFrames();
-        feedback.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.Zero)));
-        feedback.KeyFrames.Add(new SplineDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(150)),
-            new KeySpline(0.215, 0.61, 0.355, 1)));
-        feedback.KeyFrames.Add(new LinearDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(1400))));
-        feedback.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(1700))));
-        FrequencyApplied.BeginAnimation(OpacityProperty, feedback);
+        PulseAppliedBadge(FrequencyApplied);
     }
 }

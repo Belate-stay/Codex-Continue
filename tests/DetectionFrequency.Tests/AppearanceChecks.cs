@@ -28,21 +28,17 @@ static class AppearanceChecks
     public static void Loop() => WithWindow(main =>
     {
         Invoke(main, "SwitchView", View("Auto")); Pump(400);
-        var loop = Find<CheckBox>(main, "LoopSend"); loop.IsChecked = true; Pump(240); loop.ApplyTemplate();
-        var tick = (ShapePath)loop.Template.FindName("LoopTick", loop);
-        var face = (Border)loop.Template.FindName("LoopFace", loop);
-        var pen = new Pen(tick.Stroke, tick.StrokeThickness) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round };
-        var bounds = tick.TransformToAncestor(face).TransformBounds(tick.RenderedGeometry.GetRenderBounds(pen));
-        Require(Math.Abs(bounds.X + bounds.Width / 2 - face.ActualWidth / 2) < .4 &&
-            Math.Abs(bounds.Y + bounds.Height / 2 - face.ActualHeight / 2) < .4, $"The loop check is off-center: {bounds}, face={face.RenderSize}");
-        foreach (var language in new[] { Loc.Lang.Zh, Loc.Lang.En })
-        {
-            Loc.Set(language); Invoke(main, "ApplyLoc");
-            var text = Find<TextBlock>(main, "LoopHelpText");
-            Require(!text.Text.Contains("未启用时") && !text.Text.Contains("When disabled") && text.Text.Split("\n\n").Length == 2,
-                "Loop help still includes the disabled-mode paragraph or lacks readable paragraph spacing");
-            Require(text.LineHeight >= 18 && text.MaxWidth <= 320, "The shorter loop help has cramped or overlong lines");
-        }
+        var quotaToggle = Find<CheckBox>(main, "ChkQuotaContinue");
+        var multiToggle = Find<CheckBox>(main, "ChkMultiPrompt");
+        multiToggle.IsChecked = true; Pump(240);
+        quotaToggle.ApplyTemplate(); multiToggle.ApplyTemplate();
+        var active = (Border)multiToggle.Template.FindName("SwitchActiveTrack", multiToggle);
+        var thumb = (Border)multiToggle.Template.FindName("SwitchThumb", multiToggle);
+        Require(active.Opacity > 0.99 && ((TranslateTransform)thumb.RenderTransform).X >= 15.5,
+            "The Fluent switch thumb or accent track failed to settle");
+        multiToggle.IsChecked = false; Pump(240);
+        Require(active.Opacity < 0.01 && Math.Abs(((TranslateTransform)thumb.RenderTransform).X) < 0.5,
+            "Turning off the Fluent switch did not reset its track or thumb");
     });
 
     public static void Material() => WithWindow(main =>
@@ -66,8 +62,8 @@ static class AppearanceChecks
             Require(Find<RadioButton>(main, "TransparencyOn").IsChecked == true && Find<RadioButton>(main, "AccentSystem").IsChecked == true,
                 "Settings do not reflect glass/system accent");
             var accent = Find<TextBlock>(main, "LblAccent"); var transparency = Find<TextBlock>(main, "LblTransparency"); var language = Find<TextBlock>(main, "LblLang");
-            Require(accent.TranslatePoint(new Point(), main).Y < transparency.TranslatePoint(new Point(), main).Y &&
-                transparency.TranslatePoint(new Point(), main).Y < language.TranslatePoint(new Point(), main).Y, "Transparency is not below Accent in General");
+            Require(accent.TranslatePoint(new Point(), main).Y < language.TranslatePoint(new Point(), main).Y &&
+                language.TranslatePoint(new Point(), main).Y < transparency.TranslatePoint(new Point(), main).Y, "Language is not above Transparency in General");
             bool enabled = (bool)typeof(ThemeManager).GetProperty("TransparencyEnabled")!.GetValue(null)!;
             if (enabled)
             {
@@ -90,7 +86,7 @@ static class AppearanceChecks
                     main.WindowState = WindowState.Normal; Pump(100);
                 }
             }
-            foreach (double width in new[] { 640d, 1120d })
+            foreach (double width in new[] { 1140d, 1360d })
             {
                 main.Width = width; Pump(80); Find<RadioButton>(main, "TransparencyOn").BringIntoView(); Pump(40);
                 var scroll = Find<ScrollViewer>(main, "SettingsScroll");

@@ -20,7 +20,9 @@ sealed class TrayIcon : IDisposable
     readonly MenuItem _run = new TrayMenuItem();
     readonly MenuItem _exit = new TrayMenuItem();
     readonly Path _runSymbol = new() { Width = 12, Height = 12, Stretch = Stretch.Uniform };
-    readonly System.Drawing.Icon _image;
+    readonly System.Drawing.Icon _blackIcon;
+    readonly System.Drawing.Icon _whiteIcon;
+    internal bool IsUsingWhiteIcon { get; private set; }
     static readonly Geometry Play = Geometry.Parse("M3,1 L13,7 L3,13 Z");
     static readonly Geometry Stop = new RectangleGeometry(new Rect(1, 1, 12, 12), 1, 1);
     bool _running;
@@ -29,9 +31,12 @@ sealed class TrayIcon : IDisposable
     public TrayIcon(Action restore, Action settings, Action toggleRun, Action exit)
     {
         Forms.Application.EnableVisualStyles();
-        using var stream = Application.GetResourceStream(
+        using var blackStream = Application.GetResourceStream(
             new Uri("pack://application:,,,/CodexContinue;component/app.ico")).Stream;
-        _image = new System.Drawing.Icon(stream);
+        _blackIcon = new System.Drawing.Icon(blackStream);
+        using var whiteStream = Application.GetResourceStream(
+            new Uri("pack://application:,,,/CodexContinue;component/app-white.ico")).Stream;
+        _whiteIcon = new System.Drawing.Icon(whiteStream);
         var resources = new ResourceDictionary { Source = new Uri("/CodexContinue;component/TrayMenu.xaml", UriKind.Relative) };
         _menu = new ContextMenu
         {
@@ -64,10 +69,11 @@ sealed class TrayIcon : IDisposable
         };
         _icon = new Forms.NotifyIcon
         {
-            Icon = _image,
+            Icon = ThemeManager.SystemUsesLightTheme() ? _blackIcon : _whiteIcon,
             Text = "Codex-Continue",
             Visible = true,
         };
+        ApplySystemTheme(ThemeManager.SystemUsesLightTheme());
         _icon.MouseUp += (_, e) => { if (e.Button == Forms.MouseButtons.Right) ShowMenu(); };
         _icon.MouseDoubleClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) restore(); };
         UpdateState(running: false, canRun: false);
@@ -99,6 +105,13 @@ sealed class TrayIcon : IDisposable
         ApplyLanguage();
     }
 
+    public void ApplySystemTheme(bool systemUsesLightTheme)
+    {
+        if (_disposed) return;
+        IsUsingWhiteIcon = !systemUsesLightTheme;
+        _icon.Icon = systemUsesLightTheme ? _blackIcon : _whiteIcon;
+    }
+
     public void ApplyLanguage()
     {
         _open.Header = Loc.T("tray.open");
@@ -117,7 +130,8 @@ sealed class TrayIcon : IDisposable
         _menu.Items.Clear();
         _icon.Visible = false;
         _icon.Dispose();
-        _image.Dispose();
+        _blackIcon.Dispose();
+        _whiteIcon.Dispose();
     }
 }
 

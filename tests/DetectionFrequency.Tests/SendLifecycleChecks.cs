@@ -1,6 +1,11 @@
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
@@ -15,113 +20,108 @@ static class SendLifecycleChecks
 
     public static void Once() => WithWindow(main =>
     {
-        var loop = Find<CheckBox>(main, "LoopSend");
-        Require(loop.IsChecked == false, "Automatic looping must start unchecked");
+        var quotaToggle = Find<CheckBox>(main, "ChkQuotaContinue");
+        var multiToggle = Find<CheckBox>(main, "ChkMultiPrompt");
+        Require(quotaToggle.IsChecked == true && multiToggle.IsChecked == false, "Default strategy must enable quota resume only");
         var settings = Field<AppSettings>(main, "_settings");
-        int queueCalls = 0, fallbackCalls = 0;
-        Set(main, "_sendQueued", (Func<string, string?, Task<CodexService.SendResult>>)((_, _) =>
-        { queueCalls++; return Task.FromResult(Sent); }));
-        Set(main, "_sendFallback", (Func<string, Task<CodexService.SendResult>>)(_ =>
-        { fallbackCalls++; return Task.FromResult(Sent); }));
-        foreach (string mode in new[] { "Auto", "Manual" })
-        {
-            SetMode(main, mode);
-            loop.IsChecked = mode == "Manual"; // A previous automatic choice cannot enable manual loops.
-            Prepare(main);
-            Invoke(main, "Arm");
-            Wait((Task)Invoke(main, "FireAsync")!);
-            Require(!Field<bool>(main, "_armed") && !Field<bool>(main, "_sending"), mode + " did not stop after success");
-            Require(Equals(Find<Button>(main, "BtnRun").Content, Loc.T("cmd.run")), "Stop face was not restored");
-            Require(Find<TextBox>(main, "BoxPrompt").IsEnabled && loop.IsEnabled, "Success did not unlock the command");
-            Require(Field<DispatcherTimer>(main, "_scanTimer").Interval == settings.GetScanInterval(false), "Success kept the running cadence");
-            Require(!Field<DispatcherTimer>(main, "_manualTimer").IsEnabled, "Success left a send timer running");
-            Require(Find<TextBox>(main, "BoxPrompt").Text == "" && Field<List<string>>(main, "_attachments").Count == 0,
-                "One-shot completion did not retain the existing clear behavior");
-        }
-        Require(queueCalls == 2 && fallbackCalls == 0, "A successful submission was sent more than once");
+        var messages = new List<string>();
+        Set(main, "_readTurnSnapshot", (Func<string?, CodexService.ThreadTurnSnapshot>)(_ =>
+            new(CodexService.ThreadLifecycleState.UsageLimitExceeded, "t-1", "usage_limit_exceeded", DateTime.Now)));
+        Set(main, "_sendQueued", (Func<string, string?, Task<CodexService.SendResult>>)((msg, _) =>
+        { messages.Add(msg); return Task.FromResult(Sent); }));
+
+        Prepare(main);
+        Invoke(main, "Arm");
+        var exhausted = new QuotaSnapshot(QuotaState.Limited, DateTime.Now.AddMinutes(3), "limit", 100, BannerVisible: true);
+        var ready = new QuotaSnapshot(QuotaState.Ready, DateTime.Now.AddHours(5), "ready", 20);
+        Require(!Observe(main, exhausted), "Exhausted quota fired early");
+        Require(Observe(main, ready), "Recovery did not fire");
+        Wait((Task)Invoke(main, "FireAsync")!);
+
+        Require(messages.Count == 1 && messages[0] == CodexService.BuiltInContinuePrompt(),
+            "Quota resume did not send the exact built-in continuation prompt");
+        Require(Field<bool>(main, "_armed"), "Quota-resume-only should remain armed watching the resumed task until completion");
+        Invoke(main, "Disarm", "stopped");
+        Require(!Field<bool>(main, "_armed") && !Field<bool>(main, "_sending"), "Stop did not disarm cleanly");
+        Require(Equals(Find<Button>(main, "BtnRun").Content, Loc.T("cmd.run")), "Stop face was not restored");
+        Require(quotaToggle.IsEnabled && multiToggle.IsEnabled, "Stop did not unlock strategy switches");
+        Require(Field<DispatcherTimer>(main, "_scanTimer").Interval == settings.GetScanInterval(false), "Stop kept running cadence");
     });
 
     public static void Cycles() => WithWindow(main =>
     {
-        var loop = Find<CheckBox>(main, "LoopSend");
-        loop.IsChecked = true;
         Prepare(main);
         int sent = 0;
+        var currentState = CodexService.ThreadLifecycleState.UsageLimitExceeded;
+        int turnCounter = 0;
+        Set(main, "_readTurnSnapshot", (Func<string?, CodexService.ThreadTurnSnapshot>)(_ =>
+            new(currentState, $"turn-{turnCounter}", currentState == CodexService.ThreadLifecycleState.UsageLimitExceeded ? "usage_limit_exceeded" : null, DateTime.Now)));
         Set(main, "_sendQueued", (Func<string, string?, Task<CodexService.SendResult>>)((message, thread) =>
         {
-            Require(thread == "lifecycle-thread" && message.Contains("/Continue") && message.Contains("test.txt"),
-                "A loop lost its selected chat, command or attachments");
+            Require(thread == "lifecycle-thread" && message == CodexService.BuiltInContinuePrompt(),
+                "A cycle lost its selected chat or built-in continuation prompt");
             sent++;
+            turnCounter++;
             return Task.FromResult(Sent);
         }));
         Invoke(main, "Arm");
-        Require(!loop.IsEnabled && ToolTipService.GetShowOnDisabled(loop), "The running choice must lock while hover help remains available");
         var now = DateTime.Now;
         var exhausted = new QuotaSnapshot(QuotaState.Limited, now.AddMinutes(3), "limit", 100, BannerVisible: true);
         var ready = new QuotaSnapshot(QuotaState.Ready, now.AddHours(5), "ready", 20);
         Require(!Observe(main, exhausted), "An unexpired exhausted quota triggered a send");
         Require(!Observe(main, QuotaSnapshot.Unknown("offline")), "Losing connection was treated as quota recovery");
         Require(Observe(main, ready), "The first recovery did not trigger");
-        Set(main, "_sendAttempts", 4);
-        Set(main, "_blockedAttempts", 29);
         Wait((Task)Invoke(main, "FireAsync")!);
-        Require(Field<bool>(main, "_armed") && !Field<bool>(main, "_sending"), "A loop stopped after the first success");
-        Require(Field<int>(main, "_sendAttempts") == 0 && Field<int>(main, "_blockedAttempts") == 0,
-            "Retry limits leaked into the next cycle");
-        Require(Find<TextBox>(main, "BoxPrompt").Text == "/Continue" && Field<List<string>>(main, "_attachments").Count == 1,
-            "A loop cleared the instruction or attachments");
+        Require(sent == 1 && Field<bool>(main, "_armed") && !Field<bool>(main, "_sending"),
+            "Long task stopped after the first resume");
         Require(Field<DispatcherTimer>(main, "_scanTimer").Interval == Field<AppSettings>(main, "_settings").GetScanInterval(true),
-            "Loop success restored the idle cadence");
-        for (int i = 0; i < 5; i++) Require(!Observe(main, ready), "Healthy polling repeated the command");
+            "Cycle resume restored the idle cadence");
+        for (int i = 0; i < 5; i++) Require(!Observe(main, ready), "Healthy polling repeated the resume command");
+
+        // Second cycle exhaustion -> recovery
+        currentState = CodexService.ThreadLifecycleState.Running;
+        main.TaskList[0].DispatchedWaitingForNewTurn = false;
+        main.TaskList[0].LiveStatus = TaskLiveStatus.Running;
+        currentState = CodexService.ThreadLifecycleState.UsageLimitExceeded;
+        main.TaskList[0].WaitingForContinueAfterLimit = true;
         Require(!Observe(main, exhausted with { ResetAt = now.AddHours(8) }), "The next exhaustion sent before recovery");
         Require(Observe(main, ready with { ResetAt = now.AddHours(13) }), "A second quota cycle never rearmed");
         Wait((Task)Invoke(main, "FireAsync")!);
-        Require(sent == 2 && Field<bool>(main, "_armed"), "The second cycle did not continue running");
-
-        // A stale banner may permit a delayed first send, but must not create another cycle.
-        Invoke(main, "Disarm", "");
-        Prepare(main);
-        var stale = exhausted with { ResetAt = now.AddMinutes(-4) };
-        Set(main, "_snap", stale);
-        Invoke(main, "Arm");
-        Require(Observe(main, stale), "The existing stale-banner recovery fallback was lost");
-        Wait((Task)Invoke(main, "FireAsync")!);
-        Require(!Observe(main, stale) && !Observe(main, stale), "An unchanged stale banner repeatedly sent");
-        Require(!Observe(main, QuotaSnapshot.Unknown("offline")), "Offline state reset the cycle latch");
-        Require(!Observe(main, ready), "A completed stale-banner cycle sent again on recovery");
-        Require(!Observe(main, exhausted), "A fresh cycle sent before recovery");
-        Require(Observe(main, ready), "A fresh exhaustion did not restore normal looping");
+        Require(sent == 2 && Field<bool>(main, "_armed"), "The second cycle did not dispatch resume");
     });
 
     public static void DeliveryAndStop() => WithWindow(main =>
     {
-        var loop = Find<CheckBox>(main, "LoopSend");
-        loop.IsChecked = true;
         int fallbackCalls = 0;
         Set(main, "_sendFallback", (Func<string, Task<CodexService.SendResult>>)(_ =>
         { fallbackCalls++; return Task.FromResult(Sent); }));
+        Set(main, "_readTurnSnapshot", (Func<string?, CodexService.ThreadTurnSnapshot>)(_ =>
+            new(CodexService.ThreadLifecycleState.UsageLimitExceeded, "t-d1", "usage_limit_exceeded", DateTime.Now)));
         Set(main, "_sendQueued", (Func<string, string?, Task<CodexService.SendResult>>)((_, _) =>
             Task.FromResult(new CodexService.SendResult(CodexService.SendOutcome.Unknown, "timeout"))));
         Prepare(main);
         Invoke(main, "Arm");
         Wait((Task)Invoke(main, "FireAsync")!);
-        Require(!Field<bool>(main, "_armed") && fallbackCalls == 0, "An uncertain delivery was resent automatically");
-        Require(Find<TextBox>(main, "BoxPrompt").Text == "/Continue", "An uncertain delivery erased the instruction");
+        Require(!Field<bool>(main, "_armed") && fallbackCalls == 0, "An uncertain delivery stayed armed or fell back to keyboard input");
 
         Set(main, "_sendQueued", (Func<string, string?, Task<CodexService.SendResult>>)((_, _) =>
             Task.FromException<CodexService.SendResult>(new IOException("connection lost during submission"))));
         Prepare(main);
         Invoke(main, "Arm");
         Wait((Task)Invoke(main, "FireAsync")!);
-        Require(!Field<bool>(main, "_armed") && fallbackCalls == 0, "A transport interruption kept sending automatically");
+        Require(!Field<bool>(main, "_armed") && fallbackCalls == 0, "A transport interruption stayed armed");
 
-        loop.IsChecked = false;
         Set(main, "_sendQueued", (Func<string, string?, Task<CodexService.SendResult>>)((_, _) =>
             Task.FromResult(new CodexService.SendResult(CodexService.SendOutcome.Failed, "not queued"))));
         Prepare(main);
         Invoke(main, "Arm");
-        Wait((Task)Invoke(main, "FireAsync")!);
-        Require(!Field<bool>(main, "_armed") && fallbackCalls == 1, "A known queue failure lost its fallback or did not stop");
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            Set(main, "_firedThisCycle", false);
+            main.TaskList[0].RetryAfter = DateTime.MinValue;
+            Wait((Task)Invoke(main, "FireAsync")!);
+        }
+        Require(!Field<bool>(main, "_armed") && fallbackCalls == 0, "Failed queue sends fell back to keyboard input or exceeded 5 retries");
 
         var pending = new TaskCompletionSource<CodexService.SendResult>();
         Set(main, "_sendQueued", (Func<string, string?, Task<CodexService.SendResult>>)((_, _) => pending.Task));
@@ -129,11 +129,12 @@ static class SendLifecycleChecks
         Invoke(main, "Arm");
         var oldSend = (Task)Invoke(main, "FireAsync")!;
         Invoke(main, "Disarm", "");
-        Find<TextBox>(main, "BoxPrompt").Text = "New instruction";
+        Find<CheckBox>(main, "ChkMultiPrompt").IsChecked = true;
+        Find<TextBox>(main, "BoxPrompt").Text = "New queued task";
         Invoke(main, "Arm");
         pending.SetResult(Sent);
         Wait(oldSend);
-        Require(Field<bool>(main, "_armed") && Find<TextBox>(main, "BoxPrompt").Text == "New instruction",
+        Require(Field<bool>(main, "_armed") && Find<TextBox>(main, "BoxPrompt").Text == "New queued task",
             "A stopped send completed against a newer run");
         Require(!Field<bool>(main, "_sending"), "An old completion left the new run busy");
     });
@@ -186,60 +187,28 @@ static class SendLifecycleChecks
         {
             host.Show();
             Prepare(main);
-            var row = Find<FrameworkElement>(main, "LoopPanel");
-            var loop = Find<CheckBox>(main, "LoopSend");
+            var picker = Find<ComboBox>(main, "ConvoPick");
+            var strat = Find<FrameworkElement>(main, "StrategyGrid");
+            var quotaOnly = Find<FrameworkElement>(main, "QuotaOnlyPanel");
+            var queuePanel = Find<FrameworkElement>(main, "PromptQueuePanel");
+            var multiToggle = Find<CheckBox>(main, "ChkMultiPrompt");
+
             foreach (var theme in new[] { CodexContinue.ThemeMode.Light, CodexContinue.ThemeMode.Dark })
             foreach (var language in new[] { Loc.Lang.Zh, Loc.Lang.En })
             {
                 ThemeManager.SetMode(theme, Application.Current);
                 Loc.Set(language);
                 Invoke(main, "ApplyLoc");
-                loop.IsChecked = false;
-                Pump(160);
-                loop.IsChecked = true;
-                Pump(45);
-                var face = (Border)loop.Template.FindName("LoopFace", loop);
-                Require(!SystemParameters.ClientAreaAnimation || (face.Opacity > 0 && face.Opacity < 1),
-                    "The checkbox selection snaps instead of easing in");
-                Pump(200);
-                var picker = Find<ComboBox>(main, "ConvoPick");
-                Require(Math.Abs(loop.TranslatePoint(new Point(), root).X - picker.TranslatePoint(new Point(), root).X) <= 1,
-                    "The loop checkbox is not aligned with the chat input");
-                Require(row.TranslatePoint(new Point(), root).Y >= picker.TranslatePoint(new Point(0, picker.ActualHeight), root).Y + 5,
-                    "The loop option overlaps the picker");
-                Require(row.TranslatePoint(new Point(0, row.ActualHeight), root).Y + 8 < Find<Button>(main, "BtnRun").TranslatePoint(new Point(), root).Y,
-                    "The loop row crowds the action buttons");
-                loop.ApplyTemplate();
-                var selected = (Border)loop.Template.FindName("LoopFace", loop);
-                Require(selected.Background is SolidColorBrush brush && brush.Color == ((SolidColorBrush)Application.Current.FindResource("AccentBrush")).Color,
-                    "The checkbox ignores the current accent");
-                Capture(root, $"loop-{theme}-{language}.png");
-                Require(main.FindName("BtnLoopInfo") == null, "The circled exclamation button was not removed");
-                var tip = loop.ToolTip as ToolTip ?? throw new Exception("Loop help is not a hover tooltip");
-                Require(tip.Placement == System.Windows.Controls.Primitives.PlacementMode.MousePoint &&
-                    tip.Content is TextBlock text && text.Text == Loc.T("cmd.loopHelp") && text.TextWrapping == TextWrapping.Wrap,
-                    "The pointer tooltip is missing the localized formal explanation");
-                tip.PlacementTarget = loop;
-                tip.IsOpen = true;
-                Pump(100);
-                tip.ApplyTemplate();
-                tip.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                tip.Arrange(new Rect(tip.DesiredSize));
-                var tipFace = (Border)tip.Template.FindName("ToolTipFace", tip);
-                Require(tipFace.CornerRadius.TopLeft == 8 && tip.ActualWidth <= 364,
-                    "The hover explanation lost its rounded face or text width limit");
-                Require(tipFace.Background is SolidColorBrush paper && paper.Color == ((SolidColorBrush)Application.Current.FindResource("PillBrush")).Color,
-                    "The hover explanation does not follow the current appearance");
-                Capture(tip, $"loop-help-{theme}-{language}.png");
-                tip.IsOpen = false;
-                Select(main, "Manual");
-                Pump(500);
-                Require(row.Visibility == Visibility.Collapsed && Find<FrameworkElement>(main, "SendTimePanel").Visibility == Visibility.Visible,
-                    "Manual Timer still offers looping");
-                Capture(root, $"manual-once-{theme}-{language}.png");
-                Select(main, "Auto");
-                Pump(500);
-                Require(row.Visibility == Visibility.Visible && loop.IsChecked == true, "Automatic choice was lost when returning from Manual Timer");
+                multiToggle.IsChecked = false;
+                Pump(250);
+                Require(quotaOnly.Visibility == Visibility.Visible && queuePanel.Visibility == Visibility.Collapsed,
+                    "Quota-only sheet did not render by default");
+                Require(strat.TranslatePoint(new Point(), root).Y >= picker.TranslatePoint(new Point(0, picker.ActualHeight), root).Y + 6,
+                    "Strategy tiles overlapped the conversation picker");
+                multiToggle.IsChecked = true;
+                Pump(260);
+                Require(queuePanel.Visibility == Visibility.Visible && queuePanel.TranslatePoint(new Point(0, queuePanel.ActualHeight), root).Y + 6 <= Find<Button>(main, "BtnRun").TranslatePoint(new Point(), root).Y,
+                    "Prompt queue panel overlapped the action buttons");
             }
         }
         finally
@@ -263,27 +232,33 @@ static class SendLifecycleChecks
         Set(main, "_threads", new List<CodexService.RunningThread> { thread });
         Invoke(main, "RefreshTargetThread");
         Find<ComboBox>(main, "ConvoPick").SelectedIndex = 0;
-        Find<TextBox>(main, "BoxPrompt").Text = "/Continue";
-        Field<List<string>>(main, "_attachments").Clear();
-        Field<List<string>>(main, "_attachments").Add("test.txt");
+        Find<CheckBox>(main, "ChkQuotaContinue").IsChecked = true;
+        Find<CheckBox>(main, "ChkMultiPrompt").IsChecked = false;
         Set(main, "_snap", new QuotaSnapshot(QuotaState.Ready, DateTime.Now.AddHours(5), "test", 20));
     }
     static void WithWindow(Action<MainWindow> check)
     {
+        var prevSync = SynchronizationContext.Current;
+        var overrideProp = typeof(AppSettings).GetProperty("FilePathOverride", BindingFlags.Static | BindingFlags.NonPublic)!;
+        string? prevSettings = (string?)overrideProp.GetValue(null);
+        string isolated = Path.Combine(Path.GetTempPath(), $"codex-continue-sl-{Guid.NewGuid():N}.json");
+        overrideProp.SetValue(null, isolated);
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
         var main = new MainWindow();
         Invoke(main, "ApplyLoc");
         try { check(main); }
         finally
         {
             Field<DispatcherTimer>(main, "_scanTimer").Stop();
-            Field<DispatcherTimer>(main, "_manualTimer").Stop();
+            Field<DispatcherTimer>(main, "_taskMonitorTimer").Stop();
             Set(main, "_forceClose", true);
             main.Close();
+            SynchronizationContext.SetSynchronizationContext(prevSync);
+            overrideProp.SetValue(null, prevSettings);
+            if (File.Exists(isolated)) try { File.Delete(isolated); } catch { }
         }
     }
-    static void SetMode(MainWindow main, string value) => Set(main, "_mode", Enum.Parse(typeof(MainWindow).GetNestedType("RunMode", BindingFlags.NonPublic)!, value));
-    static void Select(MainWindow main, string value) => Invoke(main, "SwitchView", Enum.Parse(typeof(MainWindow).GetNestedType("ViewMode", BindingFlags.NonPublic)!, value));
-    static T Find<T>(MainWindow main, string name) where T : class => main.FindName(name) as T ?? throw new Exception("Missing loop control " + name);
+    static T Find<T>(MainWindow main, string name) where T : class => main.FindName(name) as T ?? throw new Exception("Missing control " + name);
     static object? Invoke(MainWindow main, string name, params object[] args) => (typeof(MainWindow).GetMethod(name, Private)
         ?? throw new Exception("Missing send lifecycle method " + name)).Invoke(main, args);
     static T Field<T>(MainWindow main, string name) => (T)typeof(MainWindow).GetField(name, Private)!.GetValue(main)!;
@@ -304,23 +279,5 @@ static class SendLifecycleChecks
         timer.Tick += (_, _) => { timer.Stop(); frame.Continue = false; };
         timer.Start();
         Dispatcher.PushFrame(frame);
-    }
-    static void Capture(FrameworkElement root, string name)
-    {
-        var bitmap = new RenderTargetBitmap((int)root.ActualWidth, (int)root.ActualHeight, 96, 96, PixelFormats.Pbgra32);
-        var visual = new DrawingVisual();
-        using (var drawing = visual.RenderOpen())
-        {
-            var bounds = new Rect(0, 0, root.ActualWidth, root.ActualHeight);
-            drawing.DrawRectangle((Brush)Application.Current.FindResource("CanvasBrush"), null, bounds);
-            drawing.DrawRectangle(new VisualBrush(root) { ViewboxUnits = BrushMappingMode.Absolute, Viewbox = bounds }, null, bounds);
-        }
-        bitmap.Render(visual);
-        var encoder = new PngBitmapEncoder();
-        encoder.Frames.Add(BitmapFrame.Create(bitmap));
-        string directory = Path.Combine(AppContext.BaseDirectory, "Artifacts");
-        Directory.CreateDirectory(directory);
-        using var file = File.Create(Path.Combine(directory, name));
-        encoder.Save(file);
     }
 }

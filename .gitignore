@@ -6,6 +6,7 @@ obj/
 
 # 发布/打包产物（GitHub Release 走附件，不进源码库）
 /publish/
+/publish_*/
 /release/
 
 # 过程稿与取证（只留本地，不入库）

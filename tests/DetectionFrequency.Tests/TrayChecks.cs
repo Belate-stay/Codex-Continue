@@ -96,25 +96,22 @@ static class TrayChecks
                 ((Grid)window.FindName("SplashPage")).Visibility == Visibility.Collapsed &&
                 ((Grid)window.FindName("ConnectPage")).Visibility == Visibility.Collapsed,
                 "Tray Settings does not open directly from the startup screen");
+            var multi = (CheckBox)window.FindName("ChkMultiPrompt");
             var prompt = (TextBox)window.FindName("BoxPrompt");
             var picker = (ComboBox)window.FindName("ConvoPick");
             picker.ItemsSource = new[] { new CodexService.RunningThread("tray-menu-fixture", "Tray menu fixture", false) };
-            picker.SelectedIndex = 0; prompt.Text = "";
+            picker.SelectedIndex = 0;
+            multi.IsChecked = true; prompt.Text = "";
             Require(!run.IsEnabled, "Tray Run accepts a missing prompt");
             prompt.Text = "/Continue tray menu fixture";
             Require(run.IsEnabled, "Tray Run does not enable for a complete command");
-            SetField(window, "_mode", Enum.Parse(typeof(MainWindow).GetNestedType("RunMode", BindingFlags.NonPublic)!, "Manual"));
-            SetField(window, "_manualSendAt", DateTime.Now.AddHours(3));
-            SetField(window, "_sendTimeTouched", true);
-            ((TextBox)window.FindName("BoxSendTime")).Text = DateTime.Now.AddHours(3).ToString("HH:mm");
             SetField(window, "_scanTask", Task.CompletedTask);
             Invoke(window, "Arm");
-            var deadline = Field<DateTime?>(window, "_manualSendAt");
             Invoke(window, "ShowUpdateDetails", UpdateRelease.Preview); Pump(250);
             window.Hide(); PerformClick(settings); Pump(480);
             Require(Field<bool>(window, "_armed") && !Field<bool>(window, "_updateDetailsOpen") &&
                 ((Grid)window.FindName("SettingsPage")).Visibility == Visibility.Visible &&
-                Field<DateTime?>(window, "_manualSendAt") == deadline && prompt.Text == "/Continue tray menu fixture",
+                prompt.Text == "/Continue tray menu fixture",
                 "Tray Settings interrupts the active task or remains behind release details");
             window.Hide(); PerformClick(run);
             Require(!Field<bool>(window, "_armed") && !window.IsVisible && Text(run) == Loc.T("cmd.run") && symbol.Data.ToString() == triangle,
@@ -169,32 +166,27 @@ static class TrayChecks
             var tray = Field<object>(window, "_tray");
             var icon = Field<object>(tray, "_icon");
             Require(Visible(icon), "The notification icon is missing while the app is open");
+            var multi = (CheckBox)window.FindName("ChkMultiPrompt");
             var prompt = (TextBox)window.FindName("BoxPrompt");
             var picker = (ComboBox)window.FindName("ConvoPick");
-            prompt.Text = "/Continue tray test";
             picker.ItemsSource = new[] { new CodexService.RunningThread("tray-test", "Tray test conversation", false) };
             picker.SelectedIndex = 0;
+            multi.IsChecked = true;
+            prompt.Text = "/Continue tray test";
             SetField(window, "_scanTask", Task.CompletedTask);
-            var runMode = typeof(MainWindow).GetNestedType("RunMode", BindingFlags.NonPublic)!;
-            SetField(window, "_mode", Enum.Parse(runMode, "Manual"));
-            SetField(window, "_manualSendAt", DateTime.Now.AddHours(3));
-            SetField(window, "_sendTimeTouched", true);
-            ((TextBox)window.FindName("BoxSendTime")).Text = DateTime.Now.AddHours(3).ToString("HH:mm");
             Invoke(window, "Arm");
             var scan = Field<DispatcherTimer>(window, "_scanTimer");
-            var manual = Field<DispatcherTimer>(window, "_manualTimer");
+            var monitor = Field<DispatcherTimer>(window, "_taskMonitorTimer");
             var interval = scan.Interval;
-            var deadline = Field<DateTime?>(window, "_manualSendAt");
             window.Close();
             Pump(70);
             Require(!closed && !window.IsVisible && Visible(icon),
                 "Closing the window ends the app instead of keeping it in the tray");
             Require(window.IsLoaded, "Hiding unloads the window and prevents background scans from rescheduling");
-            Require(Field<bool>(window, "_armed") && scan.IsEnabled && manual.IsEnabled && scan.Interval == interval,
-                "Hiding the window stops the armed continuation or its detection/deadline timers");
-            Require(prompt.Text == "/Continue tray test" && picker.SelectedIndex == 0 &&
-                Field<DateTime?>(window, "_manualSendAt") == deadline,
-                "Hiding the window changes its command, conversation or scheduled time");
+            Require(Field<bool>(window, "_armed") && scan.IsEnabled && monitor.IsEnabled && scan.Interval == interval,
+                "Hiding the window stops the armed continuation or its detection/monitor timers");
+            Require(prompt.Text == "/Continue tray test" && picker.SelectedIndex == 0,
+                "Hiding the window changes its command or conversation");
             Require(window.FindName("CloseDialog") == null, "Ordinary close still opens the old exit confirmation");
 
             var open = Field<object>(tray, "_open");
@@ -224,7 +216,7 @@ static class TrayChecks
             window.Close();
             PerformClick(Field<object>(tray, "_exit"));
             Pump(70);
-            Require(closed && !Visible(icon) && !scan.IsEnabled && !manual.IsEnabled &&
+            Require(closed && !Visible(icon) && !scan.IsEnabled && !monitor.IsEnabled &&
                 !Field<DispatcherTimer>(window, "_connectTimer").IsEnabled,
                 "The tray Exit action does not close the app and stop all schedulers");
             var menu = Field<ContextMenu>(tray, "_menu");

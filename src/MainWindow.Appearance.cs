@@ -21,7 +21,7 @@ public partial class MainWindow
             // Keep native blur behind the surface fade until the opaque backing has settled.
             if (_glassExit == null)
             {
-                _glassExit = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+                _glassExit = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(260) };
                 _glassExit.Tick += (_, _) => { _glassExit.Stop(); if (!ThemeManager.TransparencyEnabled) SetNativeMaterial(false); };
             }
             _glassExit.Start();
@@ -66,7 +66,7 @@ public partial class MainWindow
 
     void Transparency_Checked(object sender, RoutedEventArgs e)
     {
-        if (_loading || !IsLoaded) return;
+        if (_loading || !IsUiLoaded) return;
         _settings.Transparency = TransparencyOn.IsChecked == true;
         _settings.Save();
         ThemeManager.SetTransparency(_settings.Transparency, Application.Current);
